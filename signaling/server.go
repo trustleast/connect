@@ -40,21 +40,23 @@ type TLSNamer interface {
 }
 
 const (
-	_AuthMessageSize   = 8 + ed25519.SignatureSize
-	_MaxBodySize       = 4 << 10
-	_InvalidCharacters = "\n\r"
-	_SSEPrefixLen      = 6
-	_SSESuffixLen      = 2
-	_FrameSize         = _SSEPrefixLen + _MaxBodySize + _SSESuffixLen
+	_AuthMessageSize            = 8 + ed25519.SignatureSize
+	_MaxBodySize                = 4 << 10
+	_InvalidCharacters          = "\n\r"
+	_SSEPrefixLen               = 6
+	_SSESuffixLen               = 2
+	_FrameSize                  = _SSEPrefixLen + _MaxBodySize + _SSESuffixLen
+	_HeaderConnectInternalRelay = "CIR"
 )
 
 var (
-	sseAuthDomain = []byte("connect.sse.v1\x00")
-	ssePrefix     = []byte("data: ")
-	sseSuffix     = []byte("\n\n")
-	sseKeepalive  = []byte(": ka\n\n")
-	corsOriginAny = []string{"*"}
-	sseResponse   = []byte("HTTP/1.1 200 OK\r\n" +
+	connectInternalRelaySet = []string{"1"}
+	sseAuthDomain           = []byte("connect.sse.v1\x00")
+	ssePrefix               = []byte("data: ")
+	sseSuffix               = []byte("\n\n")
+	sseKeepalive            = []byte(": ka\n\n")
+	corsOriginAny           = []string{"*"}
+	sseResponse             = []byte("HTTP/1.1 200 OK\r\n" +
 		"Content-Type: text/event-stream\r\n" +
 		"Cache-Control: no-cache\r\n" +
 		"Connection: keep-alive\r\n" +
@@ -69,11 +71,21 @@ var (
 	errSignatureVerificationFailed = errors.New("signature verification failed")
 )
 
+// holderCacheEntry caches a pubkey's holder URL on the ingress node, populated
+// from the X-Holder header returned by a successful directory proxy-through.
+// Avoids a directory hop on repeat POSTs to the same target, which Cloudflare's
+// same-origin pinning makes likely within a session.
+type holderCacheEntry struct {
+	holderURL string
+	expiresAt time.Time
+}
+
 type server struct {
 	hub            *hub
 	gossip         *gossip // nil in single-node mode
 	pp             PeerProvider
 	proxyClient    *http.Client
+	holderCache    sync.Map // map[string]*holderCacheEntry, ingress-local, populated from directory proxy-throughs
 	framePool      sync.Pool
 	authDecodePool sync.Pool
 	authMsgPool    sync.Pool
@@ -306,6 +318,9 @@ func (s *server) listenForMessages(w http.ResponseWriter, r *http.Request, pubke
 	fmt.Printf("Listening for %s with token %s from %s: %v\n", pubkeyStr, token, r.RemoteAddr, r.Header)
 
 	s.hub.register(pubkeyStr, nc)
+	if s.gossip != nil {
+		go s.gossip.registerInDirectory(pubkeyStr)
+	}
 }
 
 // tuneConnBuffers sets SO_RCVBUF and SO_SNDBUF on a connection, unwrapping
@@ -359,20 +374,23 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request, targetStr s
 		return
 	}
 
-	// Local miss: proxy to a peer that claims this key if gossip is configured
-	// and this request has not already been proxied (prevent proxy loops).
-	if s.gossip != nil && r.Header.Get("Connect-Internal-Relay") == "" {
+	// Local miss: try gossip filter then directory fallback.
+	// Already-proxied requests are not forwarded further (prevent loops).
+	if s.gossip != nil && r.Header.Get(_HeaderConnectInternalRelay) == "" {
 		token := r.URL.Query().Get("t")
 		if proxyURL, ok := s.gossip.findPeer(targetStr, token); ok {
 			s.proxyPost(w, r, proxyURL, targetStr, body[:n])
 			return
 		}
+		s.proxyPostDirectory(w, r, targetStr, body[:n])
+		return
 	}
 
 	http.Error(w, "recipient not connected", http.StatusNotFound)
 }
 
-// proxyPost forwards a POST body to a peer node's internal HTTP address.
+// proxyPost forwards a POST body to a filter-identified peer node.
+// Used on the gossip filter hit path. Writes the peer's response status directly.
 // body must remain valid until proxyPost returns (caller owns the backing buffer).
 func (s *server) proxyPost(w http.ResponseWriter, r *http.Request, proxyBaseURL, pubkey string, body []byte) {
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
@@ -381,7 +399,7 @@ func (s *server) proxyPost(w http.ResponseWriter, r *http.Request, proxyBaseURL,
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	req.Header.Set("Connect-Internal-Relay", "1")
+	req.Header[_HeaderConnectInternalRelay] = connectInternalRelaySet
 
 	resp, err := s.proxyClient.Do(req)
 	if err != nil {
@@ -391,4 +409,97 @@ func (s *server) proxyPost(w http.ResponseWriter, r *http.Request, proxyBaseURL,
 	w.WriteHeader(resp.StatusCode)
 	io.Copy(w, resp.Body)
 	resp.Body.Close()
+}
+
+// proxyPostDirectory delivers body to the target on the directory path.
+// It checks the ingress holder cache first, then falls through to a proxy-through
+// request to the HRW directory owner. Successful deliveries populate the cache
+// so subsequent POSTs to the same target skip the directory entirely.
+func (s *server) proxyPostDirectory(w http.ResponseWriter, r *http.Request, pubkey string, body []byte) {
+	// Check ingress holder cache — populated by prior directory proxy-throughs.
+	if v, ok := s.holderCache.Load(pubkey); ok {
+		e := v.(*holderCacheEntry)
+		if time.Now().Before(e.expiresAt) {
+			if s.tryDirectProxy(r.Context(), e.holderURL, pubkey, body) {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			// Cached holder is stale — evict and fall through to directory.
+			s.holderCache.Delete(pubkey)
+		} else {
+			s.holderCache.Delete(pubkey)
+		}
+	}
+
+	ownerURL := s.gossip.hrwOwner(pubkey)
+
+	var holderURL string
+	var delivered bool
+
+	if ownerURL == s.pp.Self() {
+		// We own this directory shard. Look up the holder locally and proxy directly.
+		if h, ok := s.gossip.dir.get(pubkey); ok {
+			holderURL = h
+			delivered = s.tryDirectProxy(r.Context(), holderURL, pubkey, body)
+			if !delivered {
+				s.gossip.dir.deleteIfHolder(pubkey, holderURL)
+				holderURL = ""
+			}
+		}
+	} else {
+		// Proxy through the remote directory owner. The owner does the local
+		// lookup and forwards to the holder, returning X-Holder on success.
+		holderURL, delivered = s.proxyThroughDirectoryOwner(r.Context(), ownerURL, pubkey, body)
+	}
+
+	if !delivered {
+		http.Error(w, "recipient not connected", http.StatusNotFound)
+		return
+	}
+
+	if holderURL != "" {
+		s.holderCache.Store(pubkey, &holderCacheEntry{
+			holderURL: holderURL,
+			expiresAt: time.Now().Add(_DirectoryTTL),
+		})
+	}
+	w.WriteHeader(http.StatusAccepted)
+}
+
+// tryDirectProxy POSTs body directly to holderURL/pubkey with an internal relay
+// header. Returns true on 202. Used for holder cache hits to bypass the directory.
+func (s *server) tryDirectProxy(ctx context.Context, holderURL, pubkey string, body []byte) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		holderURL+"/"+pubkey, bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	req.Header[_HeaderConnectInternalRelay] = connectInternalRelaySet
+	resp, err := s.proxyClient.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusAccepted
+}
+
+// proxyThroughDirectoryOwner POSTs body to the directory owner, which performs
+// the local lookup and forwards to the holder. Returns the holder URL from the
+// X-Holder response header on success, for the caller to populate the cache.
+func (s *server) proxyThroughDirectoryOwner(ctx context.Context, ownerURL, pubkey string, body []byte) (holderURL string, ok bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		ownerURL+_DirectoryPath+pubkey, bytes.NewReader(body))
+	if err != nil {
+		return "", false
+	}
+	req.Header[_HeaderConnectInternalRelay] = connectInternalRelaySet
+	resp, err := s.proxyClient.Do(req)
+	if err != nil {
+		return "", false
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusAccepted {
+		return "", false
+	}
+	return resp.Header.Get("X-Holder"), true
 }

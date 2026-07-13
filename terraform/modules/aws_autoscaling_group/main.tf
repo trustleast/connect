@@ -7,7 +7,7 @@ terraform {
 
     cloudflare = {
       source  = "cloudflare/cloudflare"
-      version = "~> 4.52"
+      version = "~> 5.0"
     }
   }
 }
@@ -25,7 +25,9 @@ locals {
     filesha1("${local.repo_root}/${f}")
   ]))
 
-  binary_path   = "connect-arm64"
+  # Relative to path.module (not the caller's cwd) so the module works when
+  # sourced from another root, e.g. via git.
+  binary_path   = "${path.module}/connect-arm64"
   binary_s3_uri = "s3://${aws_s3_bucket.config.bucket}/connect-arm64"
 
   # Known before the ASG resource is created — matches aws_autoscaling_group.this.name.
@@ -48,11 +50,13 @@ resource "aws_s3_bucket" "config" {
 # Build the Go binary (ARM64 Linux). Reruns only when a .go file changes.
 resource "terraform_data" "build_binary" {
   triggers_replace = {
-    sha = local.source_hash
+    sha  = local.source_hash
+    path = local.binary_path
   }
 
   provisioner "local-exec" {
-    command = "go build -trimpath -o '${local.binary_path}' ../signaling/cmd/server/"
+    working_dir = local.repo_root
+    command     = "go build -trimpath -o '${abspath(local.binary_path)}' ./cmd/server/"
     environment = {
       CGO_ENABLED = "0"
       GOARCH      = "arm64"
@@ -103,13 +107,30 @@ resource "aws_iam_role" "instance" {
   path               = "/"
   assume_role_policy = data.aws_iam_policy_document.instance_assume_role.json
 }
+}
 
-# Same name as the former inline_policy block, so apply adopts the existing
-# inline policy in place rather than creating a second one.
-resource "aws_iam_role_policy" "instance_permissions" {
+resource "aws_iam_role_policy" "instance" {
   name = "instance_permissions"
   role = aws_iam_role.instance.id
 
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = ["ec2:DescribeInstances"]
+        Resource = "*"
+      },
+      {
+        Effect = "Allow"
+        Action = ["s3:GetObject"]
+        Resource = [
+          "${aws_s3_bucket.config.arn}/connect-arm64",
+          "${aws_s3_bucket.config.arn}/config.json",
+        ]
+      },
+    ]
+  })
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
@@ -153,8 +174,8 @@ resource "aws_security_group" "instance" {
     from_port        = 443
     to_port          = 443
     protocol         = "tcp"
-    ipv6_cidr_blocks = data.cloudflare_ip_ranges.ip_ranges.ipv6_cidr_blocks
-    cidr_blocks      = data.cloudflare_ip_ranges.ip_ranges.ipv4_cidr_blocks
+    ipv6_cidr_blocks = data.cloudflare_ip_ranges.ip_ranges.ipv6_cidrs
+    cidr_blocks      = data.cloudflare_ip_ranges.ip_ranges.ipv4_cidrs
   }
 
   # Allow intra-cluster TCP 443 and gossip UDP 9876 between instances in the same SG.

@@ -6,7 +6,7 @@ terraform {
     }
     cloudflare = {
       source  = "cloudflare/cloudflare"
-      version = "~> 4.52"
+      version = "~> 5.0"
     }
     acme = {
       source  = "vancluever/acme"
@@ -28,9 +28,15 @@ provider "acme" {
   server_url = "https://acme-v02.api.letsencrypt.org/directory"
 }
 
-# Per-region providers for the regional infrastructure modules.
+# Per-region providers for the regional infrastructure modules. Providers span
+# active and retired regions so a removed region's provider outlives its
+# resources for the apply that destroys them.
+locals {
+  provider_regions = setunion(keys(var.regions), var.retired_regions)
+}
+
 provider "aws" {
-  for_each = var.regions
+  for_each = local.provider_regions
   alias    = "multi_region"
   region   = each.key
 }

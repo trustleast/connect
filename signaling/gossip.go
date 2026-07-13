@@ -6,9 +6,11 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 const (
 	_GossipInterval = 5 * time.Second
 	_GossipPath     = "/gossip"
+	_DirectoryPath  = "/directory/"
 	_PeerTimeout    = 30 * time.Second
 	_MaxGossipBody  = 128 << 10 // 128 KB — comfortably above max filter at 30k keys (~37 KB)
 )
@@ -40,12 +43,16 @@ func peerRange(m *sync.Map, fn func(proxyURL string, ps *peerSnapshot) bool) {
 // Each node periodically POSTs a BinaryFuse[uint8] filter of its locally
 // connected SSE pubkeys to peer internal gossip endpoints. On a POST hub miss,
 // the server calls findPeer to locate a peer that likely holds the target key.
+// For the propagation window before the filter reflects a new listener, an HRW
+// directory provides exact routing: the holder registers with the HRW owner on
+// connect, and filter misses fall through to a proxy-through request to the owner.
 //
 // gossip implements http.Handler; serve it on a separate internal-only listener.
 type gossip struct {
 	hub    *hub
 	pp     PeerProvider
 	client *http.Client
+	dir    *directory // local partition of the HRW directory, keyed by HRW ownership
 
 	peers sync.Map // *peerSnapshot, keyed by sender's proxy URL (from Connect-Proxy-URL header)
 }
@@ -58,6 +65,7 @@ func newGossip(ctx context.Context, pp PeerProvider, h *hub, tlsCfg *tls.Config)
 	g := &gossip{
 		hub: h,
 		pp:  pp,
+		dir: newDirectory(ctx),
 		client: &http.Client{
 			Transport: transport,
 			Timeout:   5 * time.Second,
@@ -96,14 +104,32 @@ func (g *gossip) postTo(ctx context.Context, gossipBaseURL string, filterData []
 	}
 }
 
-// ServeHTTP handles incoming gossip POSTs on the internal listener.
-// Only POST /gossip is accepted; everything else returns 404.
+// ServeHTTP routes internal traffic on the gossip listener:
+//
+//	POST   /gossip              — filter broadcast from a peer
+//	POST   /directory/{pubkey}  — proxy-through: deliver body to holder, return X-Holder
+//	PUT    /directory/{pubkey}  — register pubkey → holderURL in local directory shard
 func (g *gossip) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost || r.URL.Path != _GossipPath {
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == _GossipPath:
+		g.handleGossipBroadcast(w, r)
+	case strings.HasPrefix(r.URL.Path, _DirectoryPath):
+		pubkey := strings.TrimPrefix(r.URL.Path, _DirectoryPath)
+		if len(pubkey) != 43 {
+			http.Error(w, "invalid pubkey", http.StatusBadRequest)
+			return
+		}
+		if r.Method == http.MethodPost {
+			g.handleDirectoryProxy(w, r, pubkey)
+		} else {
+			g.dir.serveHTTP(w, r, pubkey)
+		}
+	default:
 		w.WriteHeader(http.StatusNotFound)
-		return
 	}
+}
 
+func (g *gossip) handleGossipBroadcast(w http.ResponseWriter, r *http.Request) {
 	fromURL := r.Header.Get("Connect-Proxy-URL")
 	if fromURL == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -127,8 +153,99 @@ func (g *gossip) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	g.peers.Store(fromURL, &peerSnapshot{ts: time.Now(), filter: filter})
-
 	w.WriteHeader(http.StatusOK)
+}
+
+// handleDirectoryProxy delivers the request body to the holder registered for
+// pubkey in the local directory shard. On success it sets X-Holder to the
+// holder's base URL so the ingress node can cache it and skip the directory on
+// subsequent POSTs to the same pubkey.
+func (g *gossip) handleDirectoryProxy(w http.ResponseWriter, r *http.Request, pubkey string) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, _MaxBodySize+1))
+	if err != nil {
+		http.Error(w, "read error", http.StatusBadRequest)
+		return
+	}
+	if len(body) > _MaxBodySize {
+		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	holderURL, ok := g.dir.get(pubkey)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
+		holderURL+"/"+pubkey, bytes.NewReader(body))
+	if err != nil {
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	req.Header.Set("Connect-Internal-Relay", "1")
+
+	resp, err := g.client.Do(req)
+	if err != nil {
+		http.Error(w, "holder unreachable", http.StatusBadGateway)
+		return
+	}
+	resp.Body.Close()
+
+	if resp.StatusCode == http.StatusAccepted {
+		w.Header().Set("X-Holder", holderURL)
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
+	// Holder returned non-202 — listener disconnected. Clean up and report miss.
+	g.dir.deleteIfHolder(pubkey, holderURL)
+	http.NotFound(w, r)
+}
+
+// hrwOwner returns the proxy base URL of the node that owns pubkey under HRW,
+// considering both peers and self as candidates. Returns self when no peers are known.
+func (g *gossip) hrwOwner(pubkey string) string {
+	candidates := append(g.pp.Peers(), g.pp.Self())
+	var best string
+	var bestScore uint64
+	for _, nodeURL := range candidates {
+		if s := hrwScore(pubkey, nodeURL); s > bestScore {
+			bestScore = s
+			best = nodeURL
+		}
+	}
+	return best
+}
+
+func hrwScore(pubkey, nodeURL string) uint64 {
+	h := sha256.New()
+	h.Write([]byte(pubkey))
+	h.Write([]byte(nodeURL))
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return binary.BigEndian.Uint64(sum[:8])
+}
+
+// registerInDirectory writes pubkey → selfURL to the HRW owner node.
+// Called asynchronously after hub.register so it does not block the SSE response.
+func (g *gossip) registerInDirectory(pubkey string) {
+	self := g.pp.Self()
+	owner := g.hrwOwner(pubkey)
+	if owner == self {
+		g.dir.set(pubkey, self)
+		return
+	}
+	req, err := http.NewRequest(http.MethodPut,
+		owner+_DirectoryPath+pubkey, strings.NewReader(self))
+	if err != nil {
+		return
+	}
+	resp, err := g.client.Do(req)
+	if err != nil {
+		return
+	}
+	resp.Body.Close()
 }
 
 // nodeToken computes the deterministic routing token for pubkey on proxyURL.
