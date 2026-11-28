@@ -10,6 +10,9 @@ name: Release Clients
 # The patch is the highest existing release on the line + 1 (npm registry for JS,
 # git tags for Go). jsclient/package.json "version" is overwritten at publish time.
 #
+# Re-running a run is safe. A run releases nothing if its commit is no longer the
+# tip of main, and it skips a client that already has a release at its commit.
+#
 # The npm job uses trusted publishing (OIDC). The npm trusted publisher is bound
 # to this file name. Do not rename this file without updating it on npmjs.com.
 
@@ -61,17 +64,49 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
         run: |
+          set -o pipefail
           if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            echo "js=true" >> "$GITHUB_OUTPUT"
-            echo "go=true" >> "$GITHUB_OUTPUT"
-            exit 0
+            js=true; go=true
+          else
+            CHANGED=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+            both=false
+            grep -qxE 'VERSION|\.github/workflows/release-jsclient\.yml' <<< "$CHANGED" && both=true
+            js=$both; go=$both
+            grep -q '^jsclient/' <<< "$CHANGED" && js=true
+            grep -q '^goclient/' <<< "$CHANGED" && go=true
           fi
-          CHANGED=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
-          both=false
-          grep -qxE 'VERSION|\.github/workflows/release-jsclient\.yml' <<< "$CHANGED" && both=true
-          js=$both; go=$both
-          grep -q '^jsclient/' <<< "$CHANGED" && js=true
-          grep -q '^goclient/' <<< "$CHANGED" && go=true
+
+          # Guard 1: release only from the tip of main.
+          # A re-run checks out the commit of the original push, not the current
+          # main. If main has moved on, a re-run of an old run would publish old
+          # code under a higher patch number. npm would also tag it `latest`.
+          # Users would get a silent downgrade. Skip both clients in that case.
+          git fetch --quiet origin main
+          TIP=$(git rev-parse origin/main)
+          if [[ "$TIP" != "$GITHUB_SHA" ]]; then
+            echo "::warning::$GITHUB_SHA is not the tip of main ($TIP). Skipping release. Push a new commit to main to release."
+            js=false; go=false
+          fi
+
+          # Guard 2: do not release the same commit twice.
+          # A re-run of a run that already succeeded would publish identical code
+          # under a new patch number. Skip a client if a release of it already
+          # points at this commit.
+          if [[ "$js" == true ]]; then
+            NAME=$(jq -r '.name' jsclient/package.json)
+            # Read the registry document directly. `npm view` does not list
+            # gitHead for every version. npm records gitHead at publish time.
+            if curl -fsSL -H 'Cache-Control: no-cache' "https://registry.npmjs.org/${NAME/\//%2f}" \
+                | jq -e --arg sha "$GITHUB_SHA" '[.versions[].gitHead] | index($sha) != null' >/dev/null; then
+              echo "::notice::npm already has a release of $GITHUB_SHA. Skipping the npm publish."
+              js=false
+            fi
+          fi
+          if [[ "$go" == true ]] && [[ -n "$(git tag -l 'goclient/v*' --points-at "$GITHUB_SHA")" ]]; then
+            echo "::notice::A goclient tag already points at $GITHUB_SHA. Skipping the Go release."
+            go=false
+          fi
+
           echo "js=$js" >> "$GITHUB_OUTPUT"
           echo "go=$go" >> "$GITHUB_OUTPUT"
 
@@ -104,21 +139,35 @@ jobs:
 
       - run: npm run build
 
-      - name: Pick version
+      # The registry's version list is eventually consistent: a version that was
+      # just published can stay hidden from `npm view` for a short time. If a
+      # publish gets 409 Conflict, the patch is taken. Move to the next patch and
+      # try again.
+      - name: Pick version and publish
         env:
           LINE: ${{ needs.changes.outputs.line }}
         run: |
+          set -o pipefail
           NAME=$(jq -r '.name' package.json)
-          LAST=$(npm view "$NAME" versions --json 2>/dev/null \
+          LAST=$(npm view "$NAME" versions --json --prefer-online 2>/dev/null \
             | jq -r --arg l "$LINE." 'if type=="array" then .[] else . end
                 | select(startswith($l)) | ltrimstr($l)
                 | select(test("^[0-9]+$")) | tonumber' \
             | sort -n | tail -1)
-          VERSION="$LINE.$(( ${LAST:--1} + 1 ))"
-          npm version --no-git-tag-version --allow-same-version "$VERSION"
-          echo "Publishing ${NAME}@${VERSION}" >> "$GITHUB_STEP_SUMMARY"
-
-      - run: npm publish --provenance --tag latest
+          PATCH=$(( ${LAST:--1} + 1 ))
+          for attempt in 1 2 3 4 5; do
+            VERSION="$LINE.$PATCH"
+            npm version --no-git-tag-version --allow-same-version "$VERSION"
+            if npm publish --provenance --tag latest 2>&1 | tee publish.log; then
+              echo "Published ${NAME}@${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            grep -q 'E409' publish.log || exit 1
+            echo "${VERSION} is already taken, trying the next patch" >&2
+            PATCH=$(( PATCH + 1 ))
+          done
+          echo "Could not find a free patch after 5 attempts" >&2
+          exit 1
 
   go:
     needs: changes
