@@ -107,30 +107,11 @@ resource "aws_iam_role" "instance" {
   path               = "/"
   assume_role_policy = data.aws_iam_policy_document.instance_assume_role.json
 }
-}
 
 resource "aws_iam_role_policy" "instance" {
   name = "instance_permissions"
   role = aws_iam_role.instance.id
 
-  policy = jsonencode({
-    Version = "2012-10-17"
-    Statement = [
-      {
-        Effect   = "Allow"
-        Action   = ["ec2:DescribeInstances"]
-        Resource = "*"
-      },
-      {
-        Effect = "Allow"
-        Action = ["s3:GetObject"]
-        Resource = [
-          "${aws_s3_bucket.config.arn}/connect-arm64",
-          "${aws_s3_bucket.config.arn}/config.json",
-        ]
-      },
-    ]
-  })
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
