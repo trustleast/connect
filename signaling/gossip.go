@@ -183,7 +183,7 @@ func (g *gossip) handleDirectoryProxy(w http.ResponseWriter, r *http.Request, pu
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	req.Header.Set("Connect-Internal-Relay", "1")
+	req.Header[_HeaderConnectInternalRelay] = connectInternalRelaySet
 
 	resp, err := g.client.Do(req)
 	if err != nil {

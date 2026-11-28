@@ -1,8 +1,17 @@
 {
   "name": "@trustleast/connect",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Ed25519-authenticated WebRTC connect client",
-  "license": "ISC",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/trustleast/connect.git",
+    "directory": "jsclient"
+  },
+  "homepage": "https://github.com/trustleast/connect/tree/main/jsclient",
+  "bugs": {
+    "url": "https://github.com/trustleast/connect/issues"
+  },
   "publishConfig": {
     "access": "public"
   },
@@ -16,13 +25,16 @@
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "LICENSE"
   ],
   "scripts": {
+    "prepack": "cp ../LICENSE LICENSE",
     "build": "vite build"
   },
   "devDependencies": {
     "@types/node": "25.8.0",
+    "playwright": "1.65.1",
     "typescript": "5.9.3",
     "vite": "8.0.12",
     "vite-plugin-dts": "5.0.0"

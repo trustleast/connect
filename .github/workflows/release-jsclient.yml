@@ -1,52 +1,167 @@
-name: Build and Release JS Client
+name: Release Clients
+
+# Versioning: the root VERSION file holds the shared protocol line (MAJOR.MINOR).
+# Clients on the same line interoperate. Each client gets its own patch number:
+#
+#   - a merge to main that changes jsclient/** publishes npm  MAJOR.MINOR.<next patch>
+#   - a merge to main that changes goclient/** pushes tag     goclient/vMAJOR.MINOR.<next patch>
+#   - a change to VERSION releases both clients (patch restarts at 0 on a new line)
+#
+# The patch is the highest existing release on the line + 1 (npm registry for JS,
+# git tags for Go). jsclient/package.json "version" is overwritten at publish time.
+#
+# The npm job uses trusted publishing (OIDC). The npm trusted publisher is bound
+# to this file name. Do not rename this file without updating it on npmjs.com.
 
 on:
   push:
     branches:
       - main
     paths:
-      - "jsclient/package.json"
+      - "VERSION"
+      - "jsclient/**"
+      - "goclient/**"
+      - ".github/workflows/release-jsclient.yml"
 
 permissions:
   contents: read
-  id-token: write
+
+concurrency:
+  group: release-clients
+  cancel-in-progress: false
 
 jobs:
-  build-and-publish:
+  changes:
     runs-on: ubuntu-latest
+    outputs:
+      line: ${{ steps.line.outputs.line }}
+      js: ${{ steps.diff.outputs.js }}
+      go: ${{ steps.diff.outputs.go }}
     steps:
-      - name: Checkout Code
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
-      - name: Check version changed
-        id: check
+      - name: Read protocol line
+        id: line
         run: |
-          PREV=$(git show HEAD^:jsclient/package.json | jq -r '.version')
-          CURR=$(jq -r '.version' jsclient/package.json)
-          echo "changed=$([ "$PREV" != "$CURR" ] && echo true || echo false)" >> $GITHUB_OUTPUT
+          LINE=$(tr -d '[:space:]' < VERSION)
+          if ! [[ "$LINE" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "VERSION must be MAJOR.MINOR, got '$LINE'" >&2
+            exit 1
+          fi
+          if [[ "${LINE%%.*}" -ge 2 ]]; then
+            echo "Major >= 2 needs a /vN Go module path change first" >&2
+            exit 1
+          fi
+          echo "line=$LINE" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Node
-        if: steps.check.outputs.changed == 'true'
-        uses: actions/setup-node@v4
+      - name: Detect changed clients
+        id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$BEFORE" =~ ^0+$ ]] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "js=true" >> "$GITHUB_OUTPUT"
+            echo "go=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED=$(git diff --name-only "$BEFORE" "$GITHUB_SHA")
+          both=false
+          grep -qxE 'VERSION|\.github/workflows/release-jsclient\.yml' <<< "$CHANGED" && both=true
+          js=$both; go=$both
+          grep -q '^jsclient/' <<< "$CHANGED" && js=true
+          grep -q '^goclient/' <<< "$CHANGED" && go=true
+          echo "js=$js" >> "$GITHUB_OUTPUT"
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+
+  npm:
+    needs: changes
+    if: needs.changes.outputs.js == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: jsclient
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "24"
           cache: "npm"
           cache-dependency-path: jsclient/package-lock.json
           registry-url: "https://registry.npmjs.org"
 
-      - name: Install Dependencies
-        if: steps.check.outputs.changed == 'true'
-        working-directory: jsclient
-        run: npm ci
+      # Trusted publishing requires npm >= 11.5.1. Pinned to match spec-test.yml
+      # so package-lock.json resolves the same way everywhere.
+      - name: Update npm
+        run: npm install -g npm@11.21.2
 
-      - name: Build
-        if: steps.check.outputs.changed == 'true'
-        working-directory: jsclient
-        run: npm run build
+      - run: npm ci
 
-      - name: Publish to npm
-        if: steps.check.outputs.changed == 'true'
-        working-directory: jsclient
-        run: npm publish --provenance --tag next
+      - run: npm run build
+
+      - name: Pick version
+        env:
+          LINE: ${{ needs.changes.outputs.line }}
+        run: |
+          NAME=$(jq -r '.name' package.json)
+          LAST=$(npm view "$NAME" versions --json 2>/dev/null \
+            | jq -r --arg l "$LINE." 'if type=="array" then .[] else . end
+                | select(startswith($l)) | ltrimstr($l)
+                | select(test("^[0-9]+$")) | tonumber' \
+            | sort -n | tail -1)
+          VERSION="$LINE.$(( ${LAST:--1} + 1 ))"
+          npm version --no-git-tag-version --allow-same-version "$VERSION"
+          echo "Publishing ${NAME}@${VERSION}" >> "$GITHUB_STEP_SUMMARY"
+
+      - run: npm publish --provenance --tag latest
+
+  go:
+    needs: changes
+    if: needs.changes.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: goclient/go.sum
+
+      - name: Build and test
+        working-directory: goclient
+        env:
+          GOWORK: "off"
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Tag release
+        id: tag
+        env:
+          LINE: ${{ needs.changes.outputs.line }}
+        run: |
+          LAST=$(git tag -l "goclient/v$LINE.*" \
+            | sed -E "s#^goclient/v$LINE\.##" \
+            | grep -E '^[0-9]+$' | sort -n | tail -1)
+          TAG="goclient/v$LINE.$(( ${LAST:--1} + 1 ))"
+          git tag "$TAG" "$GITHUB_SHA"
+          git push origin "refs/tags/$TAG"
+          echo "version=${TAG#goclient/}" >> "$GITHUB_OUTPUT"
+          echo "Tagged $TAG" >> "$GITHUB_STEP_SUMMARY"
+
+      # Ask the Go module proxy to fetch the new version so pkg.go.dev indexes it.
+      - name: Warm module proxy
+        working-directory: ${{ runner.temp }}
+        env:
+          GOWORK: "off"
+          GOPROXY: https://proxy.golang.org
+        run: go list -m "github.com/trustleast/connect/goclient@${{ steps.tag.outputs.version }}"

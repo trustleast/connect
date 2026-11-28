@@ -5,3 +5,4 @@ terraform/terraform.tfstate
 terraform/modules/ami/ops-*.json
 terraform/**/connect-arm64
 *.prof
+goclient/spec-tester
