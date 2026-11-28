@@ -800,8 +800,9 @@ export class ConnectClient {
           while ((nl = buf.indexOf("\n")) >= 0) {
             const line = buf.slice(0, nl).trimEnd();
             buf = buf.slice(nl + 1);
-            if (!line.startsWith("data: ")) continue;
-            const data = line.slice(6);
+            // trimEnd turns an empty token line ("data: ") into "data:".
+            if (!line.startsWith("data:")) continue;
+            const data = line.slice(line.startsWith("data: ") ? 6 : 5);
             if (firstData) {
               firstData = false;
               this.nodeToken = data;

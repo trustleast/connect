@@ -103,7 +103,7 @@ func TestProxyOnMiss(t *testing.T) {
 	assertEqual(t, data, string(testSDP))
 }
 
-// TestProxyLoopPrevention verifies that a proxied POST (Connect-Internal-Relay: 1)
+// TestProxyLoopPrevention verifies that a proxied POST (CIR: 1)
 // is never re-proxied on a miss, and returns 404 instead.
 func TestProxyLoopPrevention(t *testing.T) {
 	pp := newTestPeerProvider()
@@ -118,7 +118,7 @@ func TestProxyLoopPrevention(t *testing.T) {
 	s.gossip.injectPeer(pubStr, "http://127.0.0.1:19999") // unreachable
 
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/"+pubStr, bytes.NewReader(testSDP))
-	req.Header.Set("Connect-Internal-Relay", "1")
+	req.Header.Set(_HeaderConnectInternalRelay, "1")
 	resp, err := (&http.Client{}).Do(req)
 	assertEqual(t, err, nil)
 	resp.Body.Close()
@@ -244,4 +244,29 @@ func TestStaleTokenFallsBackToGossip(t *testing.T) {
 	assertEqual(t, resp.StatusCode, http.StatusAccepted)
 
 	assertEqual(t, <-got, string(testSDP))
+}
+
+// TestDirectoryProxyMarksInternalRelay verifies that the directory owner marks
+// the POST it forwards to the holder as already proxied. Without the marker, a
+// holder whose listener is gone would re-proxy the request (proxy loop).
+func TestDirectoryProxyMarksInternalRelay(t *testing.T) {
+	gotHeader := make(chan string, 1)
+	holder := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHeader <- r.Header.Get(_HeaderConnectInternalRelay)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer holder.Close()
+
+	s := newServer(t.Context(), newTestPeerProvider())
+	_, priv, err := ed25519.GenerateKey(nil)
+	assertEqual(t, err, nil)
+	pubStr := base64.RawURLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
+	s.gossip.dir.set(pubStr, holder.URL)
+
+	req := httptest.NewRequest(http.MethodPost, "/"+pubStr, bytes.NewReader(testSDP))
+	rec := httptest.NewRecorder()
+	s.gossip.handleDirectoryProxy(rec, req, pubStr)
+
+	assertEqual(t, <-gotHeader, "1")
+	assertEqual(t, rec.Code, http.StatusNotFound)
 }

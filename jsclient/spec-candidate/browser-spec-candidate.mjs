@@ -56,20 +56,53 @@ server.listen(0, "127.0.0.1", async () => {
     `&client=${encodeURIComponent("/dist/index.js")}`;
 
   log(`opening ${pageURL}`);
-  openBrowser(pageURL);
+  try {
+    browser = await openBrowser(pageURL);
+  } catch (err) {
+    done.reject(err);
+  }
 });
 
+let browser;
+let exitCode = 0;
 try {
   await done.promise;
-  server.close();
-  process.exit(0);
 } catch (err) {
-  server.close();
   console.error(err?.stack || err);
-  process.exit(1);
+  exitCode = 1;
+}
+await browser?.close().catch(() => {});
+server.close();
+process.exit(exitCode);
+
+// SPEC_CANDIDATE_BROWSER=headless runs the page in Playwright's headless
+// Chromium (used by CI). Otherwise the page opens in the system browser.
+async function openBrowser(url) {
+  if (process.env.SPEC_CANDIDATE_BROWSER === "headless") {
+    return openHeadless(url);
+  }
+  openSystemBrowser(url);
+  return undefined;
 }
 
-function openBrowser(url) {
+async function openHeadless(url) {
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch({
+    args: [
+      // Offer real host candidates instead of mDNS .local names, which the
+      // Go tester cannot resolve on CI runners.
+      "--disable-features=WebRtcHideLocalIpsWithMdns",
+      "--allow-loopback-in-peer-connection",
+    ],
+  });
+  const page = await browser.newPage();
+  page.on("console", (msg) => log(`console.${msg.type()}: ${msg.text()}`));
+  page.on("pageerror", (err) => done.reject(err));
+  await page.goto(url);
+  return browser;
+}
+
+function openSystemBrowser(url) {
   const cmd = process.env.BROWSER || defaultBrowserCommand();
   const args =
     process.platform === "win32" && !process.env.BROWSER

@@ -1,0 +1,74 @@
+name: Test
+
+# Unit tests, vet and type checks. No path filter, so these jobs can be
+# required status checks on main.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+          cache-dependency-path: |
+            goclient/go.sum
+            signaling/go.sum
+            signaling/cmd/server/go.sum
+
+      - name: Vet and test signaling
+        working-directory: signaling
+        run: |
+          go vet ./...
+          go test -race ./...
+
+      - name: Vet and build signaling server
+        working-directory: signaling/cmd/server
+        run: |
+          go vet ./...
+          go build ./...
+
+      # GOWORK=off checks goclient as consumers get it from the module proxy.
+      - name: Vet and test goclient
+        working-directory: goclient
+        env:
+          GOWORK: "off"
+        run: |
+          go vet ./...
+          go test -race ./...
+
+  js:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: jsclient
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: jsclient/package-lock.json
+
+      # Pinned to match release-jsclient.yml and spec-test.yml.
+      - name: Install dependencies
+        run: |
+          npm install -g npm@11.21.2
+          npm ci
+
+      - name: Type check
+        run: npx tsc --noEmit -p tsconfig.json
+
+      - name: Build
+        run: npm run build

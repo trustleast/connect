@@ -120,7 +120,7 @@ On a local hub miss, the node runs the following lookup sequence:
 
 3. **404** — if no peer claims the key.
 
-`Connect-Internal-Relay: 1` is set on proxied requests to prevent proxy loops; a node that
+`CIR: 1` is set on proxied requests to prevent proxy loops; a node that
 receives a proxied request never re-proxies it.
 
 ### Intra-Cluster Routing Rules
@@ -128,7 +128,7 @@ receives a proxied request never re-proxies it.
 | Request param/header | Behavior                                                                              |
 | -------------------- | ------------------------------------------------------------------------------------- |
 | `?t=<token>`         | Bypass filter scan; proxy to the matching peer's proxy URL                            |
-| `Connect-Internal-Relay`   | Already proxied; attempt local deliver only, return 404 on miss — never re-proxy      |
+| `CIR`                | Already proxied; attempt local deliver only, return 404 on miss — never re-proxy      |
 | (none)               | Local deliver first; fall back to filter scan; 404 on total miss                      |
 
 ---

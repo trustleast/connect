@@ -1,13 +1,32 @@
 name: Spec Test
 
+# Runs the latest released spec-tester against each client library, through a
+# signaling server built from this PR. The released tester is the reference
+# implementation of the protocol as it last shipped.
+
 on:
   pull_request:
     paths:
-      - 'goclient/**'
+      - "goclient/**"
+      - "jsclient/**"
+      - "signaling/**"
+      - "go.work"
+      - "go.work.sum"
+      - ".github/workflows/spec-test.yml"
+
+permissions:
+  contents: read
 
 jobs:
   spec-test:
+    name: spec-test (${{ matrix.candidate }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        candidate: [go, js]
+    env:
+      SERVER_URL: http://127.0.0.1:8080
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -15,18 +34,69 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
-          cache: true
-
-      - name: Build spec-candidate
-        run: go build -o bin/spec-candidate ./goclient/cmd/spec-candidate
+          go-version: "1.25"
+          cache-dependency-path: |
+            goclient/go.sum
+            signaling/go.sum
+            signaling/cmd/server/go.sum
 
       - name: Download latest spec-tester
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mkdir -p bin
           gh release download --pattern "spec-tester-linux-amd64" --output bin/spec-tester
           chmod +x bin/spec-tester
 
-      - name: Run spec test
-        run: bin/spec-tester -- bin/spec-candidate
+      - name: Start local signaling server
+        env:
+          # Single-node mode. Setting the region skips the EC2 metadata lookup.
+          AWS_REGION: us-east-1
+        run: |
+          go build -o bin/server ./signaling/cmd/server
+          nohup bin/server -addr 127.0.0.1:8080 -gossip-addr "" > server.log 2>&1 &
+          for i in $(seq 1 30); do
+            # Any HTTP response means the server is up (GET without auth is a 4xx).
+            if curl -s -o /dev/null "$SERVER_URL/ping"; then exit 0; fi
+            sleep 1
+          done
+          echo "signaling server did not start" >&2
+          cat server.log >&2
+          exit 1
+
+      - name: Build Go candidate
+        if: matrix.candidate == 'go'
+        run: go build -o bin/spec-candidate ./goclient/cmd/spec-candidate
+
+      - name: Set up Node
+        if: matrix.candidate == 'js'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: jsclient/package-lock.json
+
+      - name: Build JS candidate
+        if: matrix.candidate == 'js'
+        working-directory: jsclient
+        run: |
+          # Pinned to match release-jsclient.yml. Regenerate package-lock.json
+          # with this version: npx npm@11.21.2 install --package-lock-only
+          npm install -g npm@11.21.2
+          npm ci
+          npm run build
+          npx playwright install --with-deps --only-shell chromium
+
+      - name: Run spec test (go)
+        if: matrix.candidate == 'go'
+        run: bin/spec-tester -server-url "$SERVER_URL" -- bin/spec-candidate
+
+      - name: Run spec test (js)
+        if: matrix.candidate == 'js'
+        env:
+          SPEC_CANDIDATE_BROWSER: headless
+        run: bin/spec-tester -server-url "$SERVER_URL" -- node jsclient/spec-candidate/browser-spec-candidate.mjs
+
+      - name: Signaling server log
+        if: failure()
+        run: cat server.log
