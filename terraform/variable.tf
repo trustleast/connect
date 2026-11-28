@@ -40,3 +40,9 @@ variable "cluster_secret" {
   sensitive   = true
   description = "Shared HRW hash secret for cluster routing. All nodes in all regions must use the same value."
 }
+
+variable "retired_regions" {
+  type        = set(string)
+  default     = []
+  description = "Regions removed from var.regions whose resources still need destroying. To remove a region, move it here, apply, then drop it from this list."
+}

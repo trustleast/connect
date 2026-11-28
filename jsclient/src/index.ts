@@ -15,6 +15,10 @@ const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
 const TS_WINDOW_SECS = 30;
 const CONN_CLEANUP_MS = 5_000;
+// The server writes an SSE keepalive every 20s. A stream silent for longer
+// than this is dead, typically a socket that went half-open while the page
+// was frozen in the background, and must be replaced before dialing over it.
+const SSE_STALE_MS = 45_000;
 
 export type SignalDirection = "inbound-sse" | "outbound-post";
 
@@ -183,6 +187,11 @@ export class ConnectClient {
   private sseReady: Promise<void> = new Promise(
     (r) => (this.sseReadyResolve = r),
   );
+  private sseReadyResolved = false;
+  // Time of the last bytes read from the SSE stream, keepalives included.
+  private sseLastActivity = 0;
+  // Aborts only the current SSE stream; runSSE then reconnects immediately.
+  private sseAbort: AbortController | undefined;
 
   private constructor(
     keyPair: CryptoKeyPair,
@@ -262,6 +271,7 @@ export class ConnectClient {
     signal?.addEventListener("abort", onAbort, { once: true });
 
     try {
+      this.replaceStaleSSE();
       // Wait for an active SSE connection before dialing. sseReady is reset at
       // the start of each runSSE iteration and resolved once the token arrives.
       await (signal
@@ -318,6 +328,21 @@ export class ConnectClient {
       pc.close();
     }
     this.sessions.clear();
+  }
+
+  // Blocks dialers until a new SSE stream is up. A no-op while already waiting.
+  private armSseReady(): void {
+    if (!this.sseReadyResolved) return;
+    this.sseReadyResolved = false;
+    this.sseReady = new Promise((r) => (this.sseReadyResolve = r));
+  }
+
+  // Drops the SSE stream if it has gone silent past the keepalive interval.
+  private replaceStaleSSE(): void {
+    if (!this.sseReadyResolved || !this.sseAbort) return;
+    if (Date.now() - this.sseLastActivity < SSE_STALE_MS) return;
+    this.armSseReady();
+    this.sseAbort.abort();
   }
 
   private sessionKey(pubkey: string, challenge: Uint8Array): string {
@@ -694,6 +719,7 @@ export class ConnectClient {
     let backoff = RECONNECT_BASE_MS;
 
     const cleanupId = setInterval(() => {
+      this.replaceStaleSSE();
       for (const [key, session] of this.sessions) {
         if (
           session.pc.connectionState === "failed" ||
@@ -719,7 +745,9 @@ export class ConnectClient {
     while (!this.closed) {
       // Re-arm before each connection attempt so Dial callers block while
       // disconnected or reconnecting.
-      this.sseReady = new Promise((r) => (this.sseReadyResolve = r));
+      this.armSseReady();
+      const sseAbort = new AbortController();
+      this.sseAbort = sseAbort;
       // Tracks whether the stream closed cleanly (server-initiated, e.g. node
       // eviction due to HRW ownership change) vs. due to an error.
       let cleanClose = false;
@@ -744,13 +772,17 @@ export class ConnectClient {
         // URL — node targeting is an implementation detail of redirect handling.
         const resp = await fetch(
           `${this.options.serverUrl}${path}?sig=${base64UrlEncode(combined)}`,
-          { signal: this.abort.signal, redirect: "follow" },
+          {
+            signal: AbortSignal.any([this.abort.signal, sseAbort.signal]),
+            redirect: "follow",
+          },
         );
 
         if (!resp.ok || !resp.body)
           throw new Error(`SSE connect failed: ${resp.status}`);
 
         backoff = RECONNECT_BASE_MS;
+        this.sseLastActivity = Date.now();
 
         const reader = resp.body.getReader();
         let buf = "";
@@ -762,6 +794,7 @@ export class ConnectClient {
             cleanClose = true;
             break;
           }
+          this.sseLastActivity = Date.now();
           buf += dec.decode(value, { stream: true });
           let nl: number;
           while ((nl = buf.indexOf("\n")) >= 0) {
@@ -772,6 +805,7 @@ export class ConnectClient {
             if (firstData) {
               firstData = false;
               this.nodeToken = data;
+              this.sseReadyResolved = true;
               this.sseReadyResolve();
               continue;
             }
@@ -790,11 +824,10 @@ export class ConnectClient {
           }
         }
       } catch (e: unknown) {
-        if (
-          this.closed ||
-          (e instanceof DOMException && e.name === "AbortError")
-        )
-          return;
+        if (this.closed) return;
+        // A stale stream was dropped on purpose; reconnect without delay.
+        if (sseAbort.signal.aborted) continue;
+        if (e instanceof DOMException && e.name === "AbortError") return;
         backoff = Math.min(backoff * 2, RECONNECT_MAX_MS);
       }
 
