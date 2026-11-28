@@ -7,14 +7,21 @@ import {
   icePayload,
 } from "./crypto.js";
 
+// Two independent STUN providers: if one is unreachable or its port is
+// blocked, server-reflexive candidates still come from the other. Cloudflare
+// listens on the standard port 3478 and resolves over IPv6.
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
-  { urls: "stun:stun.l.google.com:19302" },
+  { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
 ];
 
 const RECONNECT_BASE_MS = 1000;
 const RECONNECT_MAX_MS = 30_000;
 const TS_WINDOW_SECS = 30;
 const CONN_CLEANUP_MS = 5_000;
+// Delays before each ICE candidate POST retry. A lost candidate can be the
+// only pair that would have connected, and a POST can fail transiently (for
+// example a 404 while the peer's listener is still propagating across nodes).
+const ICE_RETRY_DELAYS_MS = [250, 1_000];
 // The server writes an SSE keepalive every 20s. A stream silent for longer
 // than this is dead, typically a socket that went half-open while the page
 // was frozen in the background, and must be replaced before dialing over it.
@@ -391,24 +398,26 @@ export class ConnectClient {
         pending.push(candidateJson);
         return;
       }
-      void this.postICE(
+      void this.postICEWithRetry(
+        pc,
         remotePubkey,
         candidateJson,
         challenge,
         nodeToken,
-      ).catch(() => {});
+      );
     };
 
     return () => {
       if (released) return;
       released = true;
       for (const candidateJson of pending) {
-        void this.postICE(
+        void this.postICEWithRetry(
+          pc,
           remotePubkey,
           candidateJson,
           challenge,
           nodeToken,
-        ).catch(() => {});
+        );
       }
       pending.length = 0;
     };
@@ -461,6 +470,27 @@ export class ConnectClient {
       },
       nodeToken,
     );
+  }
+
+  // Posts one ICE candidate, retrying on failure. Stops early once the PC or
+  // the client is closed. Never throws.
+  private async postICEWithRetry(
+    pc: RTCPeerConnection,
+    remotePubkey: string,
+    candidateJson: string,
+    challenge: Uint8Array,
+    nodeToken?: string,
+  ): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.postICE(remotePubkey, candidateJson, challenge, nodeToken);
+        return;
+      } catch {
+        if (attempt >= ICE_RETRY_DELAYS_MS.length) return;
+      }
+      await this.sleep(ICE_RETRY_DELAYS_MS[attempt]);
+      if (this.closed || pc.connectionState === "closed") return;
+    }
   }
 
   private async postICE(

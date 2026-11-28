@@ -41,11 +41,21 @@ const (
 	SignalOutboundPOST SignalDirection = "outbound-post"
 )
 
+// defaultConfiguration uses two independent STUN providers: if one is
+// unreachable or its port is blocked, server-reflexive candidates still come
+// from the other. Cloudflare listens on the standard port 3478 and resolves
+// over IPv6. pion gathers udp4 and udp6 by default.
 var defaultConfiguration = webrtc.Configuration{
 	ICEServers: []webrtc.ICEServer{
-		{URLs: []string{"stun:stun.l.google.com:19302"}},
+		{URLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
 	},
 }
+
+// iceRetryDelays are the waits before each ICE candidate POST retry. A lost
+// candidate can be the only pair that would have connected, and a POST can
+// fail transiently (for example a 404 while the peer's listener is still
+// propagating across nodes).
+var iceRetryDelays = []time.Duration{250 * time.Millisecond, time.Second}
 
 // options configures a Client.
 type options struct {
@@ -423,10 +433,25 @@ func (c *Client) makePC(ctx context.Context, remotePubkey string, challenge []by
 	released := false
 	var pending []string
 
+	// send runs in its own goroutine so retry waits never block the SSE read
+	// loop or pion's candidate callback. Candidate order does not matter.
 	send := func(candidateJSON string) {
-		if err := c.postICE(ctx, remotePubkey, candidateJSON, challenge, dialerToken); err != nil {
-			fmt.Println("failed to post ICE candidate:", err)
-		}
+		go func() {
+			for attempt := 0; ; attempt++ {
+				err := c.postICE(ctx, remotePubkey, candidateJSON, challenge, dialerToken)
+				if err == nil || attempt >= len(iceRetryDelays) {
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(iceRetryDelays[attempt]):
+				}
+				if pc.ConnectionState() == webrtc.PeerConnectionStateClosed {
+					return
+				}
+			}
+		}()
 	}
 
 	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
