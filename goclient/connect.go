@@ -1,10 +1,12 @@
 // Package connect implements a WebRTC signaling client that works with the
 // connect relay server. It handles:
-//   - Authenticated SSE subscription (ed25519 signed timestamp)
+//   - Authenticated SSE subscription (ML-DSA signed timestamp)
 //   - Offer/answer/ICE exchange via signed relay messages
 //
 // The server is treated as an untrusted pipe. All message authenticity is
-// verified client-side via ed25519 signatures before any SDP is applied.
+// verified client-side via ML-DSA-87 signatures before any SDP is applied.
+// Clients are addressed by the SHA-256 hash of their public key. Offers and
+// answers carry the full key, which is pinned for that session only.
 // Auth is proven during the SDP exchange: the dialer generates a random
 // challenge included in the offer, and all subsequent messages are signed over
 // the challenge. Any verification failure closes the PeerConnection.
@@ -12,29 +14,33 @@ package connect
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
-	"encoding/base64"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
 	mathrand "math/rand/v2"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/dtls/v4/pkg/crypto/elliptic"
+	"github.com/pion/dtls/v4/pkg/protocol"
+	"github.com/pion/webrtc/v5"
 )
 
 const (
 	_ReconnectBaseMS  = 1_000
 	_ReconnectMaxMS   = 30_000
 	_DefaultServerURL = "https://connect.peerwave.ai"
+
+	challengeSize = 32
 
 	SignalInboundSSE   SignalDirection = "inbound-sse"
 	SignalOutboundPOST SignalDirection = "outbound-post"
@@ -50,8 +56,7 @@ var defaultConfiguration = webrtc.Configuration{
 	},
 }
 
-// connCleanupInterval is how often Listen sweeps conns for PeerConnections in
-// the Failed or Closed state. A var so tests can shorten it.
+// connCleanupInterval is how often Listen sweeps conns for dead PeerConnections. A var so tests can shorten it.
 var connCleanupInterval = 5 * time.Second
 
 // iceRetryDelays are the waits before each ICE candidate POST retry. A lost
@@ -65,18 +70,18 @@ type options struct {
 	ServerURL     string
 	Configuration webrtc.Configuration
 	SettingEngine *webrtc.SettingEngine
-	PrivateKey    ed25519.PrivateKey
+	PrivateKey    *mldsa.PrivateKey
 	// AcceptConnection is called after offer signature and timestamp verification,
 	// before a PeerConnection is created or an answer sent. Return false to silently
 	// drop the offer — no response is sent to the dialer, to avoid leaking whether
 	// the key is active. If nil, all offers are denied.
-	AcceptConnection func(remotePubkey string) bool
+	AcceptConnection func(remoteAddress string) bool
 	// OnIncoming is called when an incoming offer has been verified and accepted,
 	// before the answer is sent. Wire OnDataChannel and media track handlers here.
 	// The PC may still be closed if a subsequent ICE candidate fails auth.
-	// While Listen runs, the library also closes the PC once it reaches the
-	// Failed state, which releases its ICE, DTLS and SCTP resources.
-	OnIncoming func(pc *webrtc.PeerConnection, remotePubkey string)
+	// While Listen runs, the library also closes the PC once it fails or the
+	// remote closes it, which releases its ICE, DTLS and SCTP resources.
+	OnIncoming func(pc *webrtc.PeerConnection, remoteAddress string)
 	// OnSignal observes every raw signaling payload sent or received by this
 	// client. It is informational only; callbacks cannot mutate or drop messages.
 	OnSignal func(SignalEvent)
@@ -100,25 +105,27 @@ func WithConfiguration(cfg webrtc.Configuration) Option {
 }
 
 // WithSettingEngine sets the pion SettingEngine for advanced WebRTC tuning.
+// The DTLS version and key exchange group are always overridden: connections
+// require DTLS 1.3 with X25519MLKEM768.
 func WithSettingEngine(se *webrtc.SettingEngine) Option {
 	return func(o *options) { o.SettingEngine = se }
 }
 
-// WithPrivateKey sets the ed25519 private key. If not set, one is generated.
-func WithPrivateKey(key ed25519.PrivateKey) Option {
+// WithPrivateKey sets the ML-DSA-87 private key. If not set, one is generated.
+func WithPrivateKey(key *mldsa.PrivateKey) Option {
 	return func(o *options) { o.PrivateKey = key }
 }
 
 // WithAcceptConnection sets the callback that decides whether to accept an
 // incoming offer. Return false to silently drop. If not set, all offers are
 // denied.
-func WithAcceptConnection(fn func(remotePubkey string) bool) Option {
+func WithAcceptConnection(fn func(remoteAddress string) bool) Option {
 	return func(o *options) { o.AcceptConnection = fn }
 }
 
 // WithOnIncoming sets the callback invoked when an incoming offer is verified
 // and accepted, before the answer is sent.
-func WithOnIncoming(fn func(pc *webrtc.PeerConnection, remotePubkey string)) Option {
+func WithOnIncoming(fn func(pc *webrtc.PeerConnection, remoteAddress string)) Option {
 	return func(o *options) { o.OnIncoming = fn }
 }
 
@@ -134,20 +141,9 @@ type SignalDirection string
 
 // SignalEvent is a passive observation of one wire payload.
 type SignalEvent struct {
-	Direction    SignalDirection
-	RemotePubkey string
-	Payload      string
-}
-
-// wireMessage is the signed envelope relayed through the server.
-// base64url(JSON) keeps the payload newline-free for SSE framing.
-type wireMessage struct {
-	From      string `json:"from"`
-	Data      string `json:"data"`
-	Challenge string `json:"challenge"`
-	Ts        string `json:"ts,omitempty"`
-	Sig       string `json:"sig"`
-	Token     string `json:"token,omitempty"` // sender's node routing token, not signed
+	Direction     SignalDirection
+	RemoteAddress string
+	Payload       string
 }
 
 // redirectCacheTransport is an http.RoundTripper that caches 308 redirect
@@ -208,22 +204,17 @@ func parseMaxAge(cc string) time.Duration {
 }
 
 // connKey is the composite key for the conns map. Including the challenge
-// allows a single remote pubkey to have multiple simultaneous connections.
+// allows a single remote address to have multiple simultaneous connections.
 type connKey struct {
-	pubkey    string
-	challenge [32]byte
-}
-
-func makeConnKey(pubkey string, challenge []byte) connKey {
-	var k connKey
-	k.pubkey = pubkey
-	copy(k.challenge[:], challenge)
-	return k
+	address   string
+	challenge string
 }
 
 // Client connects to the relay server and manages WebRTC peer connections.
 type Client struct {
 	api        *webrtc.API
+	address    string
+	publicKey  string // base64url, sent in offers and answers
 	opts       options
 	httpClient *http.Client
 	conns      sync.Map     // connKey → *connState
@@ -247,18 +238,20 @@ func (c *Client) getNodeToken() string {
 // connState holds per-connection state.
 //
 // For outbound connections (created by Dial): authDone is a buffered channel
-// that receives nil on successful auth or an error on failure; offerSdp is the
-// SDP sent with the offer, written before the connState is stored in conns and
-// read only after it is loaded, so no additional synchronization is needed.
+// that receives nil on successful auth or an error on failure; offerHash is the
+// hash of the sent offer, which the answer must echo. remoteKey is nil until the
+// answer is verified.
 //
-// For inbound connections (created by handleOffer): authDone and offerSdp are
-// zero; no goroutine is waiting on auth. dialerToken holds the routing token
-// extracted from the offer, appended as ?t=<token> on replies back to the dialer.
+// For inbound connections (created by handleOffer): authDone and offerHash are
+// zero; no goroutine is waiting on auth.
+//
+// remoteKey is the peer's public key, pinned for this session. After the state
+// is stored in conns, only the SSE read loop accesses it.
 type connState struct {
-	pc          *webrtc.PeerConnection
-	authDone    chan error // buffered(1); nil for inbound connections
-	offerSdp    string     // set before conns.Store; empty for inbound connections
-	dialerToken string     // routing token from offer; empty for outbound connections
+	pc        *webrtc.PeerConnection
+	authDone  chan error // buffered(1); nil for inbound connections
+	offerHash string
+	remoteKey *mldsa.PublicKey
 }
 
 // sendAuth signals the auth channel if set. Non-blocking: if a prior signal
@@ -273,28 +266,10 @@ func sendAuth(ch chan error, err error) {
 	}
 }
 
-// parseSenderAndSig decodes the sender public key and signature from a message.
-func parseSenderAndSig(from, sig string) (ed25519.PublicKey, []byte, error) {
-	sender, err := base64.RawURLEncoding.DecodeString(from)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid sender pubkey")
-	}
-	sigBytes, err := base64.RawURLEncoding.DecodeString(sig)
-	if err != nil {
-		return nil, nil, fmt.Errorf("invalid signature")
-	}
-	return ed25519.PublicKey(sender), sigBytes, nil
-}
-
-func (c *Client) pubKeyRaw() ed25519.PublicKey {
-	return c.opts.PrivateKey.Public().(ed25519.PublicKey)
-}
-
-// Pubkey returns the base64url-encoded Ed25519 public key identifying this
-// client on the relay. Share this so others can reach you via Dial.
-func (c *Client) Pubkey() string {
-	return base64.RawURLEncoding.EncodeToString(c.pubKeyRaw())
-}
+// Address returns the address identifying this client on the relay: the
+// base64url-encoded SHA-256 hash of its public key. Share this so others can
+// reach you via Dial.
+func (c *Client) Address() string { return c.address }
 
 // New creates a Client. Call Listen to start receiving incoming connections.
 func New(optFuncs ...Option) (*Client, error) {
@@ -307,21 +282,31 @@ func New(optFuncs ...Option) (*Client, error) {
 	}
 
 	if opts.PrivateKey == nil {
-		_, privKey, err := ed25519.GenerateKey(rand.Reader)
+		privKey, err := mldsa.GenerateKey(mldsa.MLDSA87())
 		if err != nil {
 			return nil, fmt.Errorf("generating key pair: %w", err)
 		}
 		opts.PrivateKey = privKey
 	}
+	publicKey := opts.PrivateKey.PublicKey()
+	if publicKey.Parameters() != mldsa.MLDSA87() {
+		return nil, fmt.Errorf("private key must be ML-DSA-87, got %s", publicKey.Parameters())
+	}
 	opts.ServerURL = strings.TrimRight(opts.ServerURL, "/")
 
-	api := webrtc.NewAPI()
+	var se webrtc.SettingEngine
 	if opts.SettingEngine != nil {
-		api = webrtc.NewAPI(webrtc.WithSettingEngine(*opts.SettingEngine))
+		se = *opts.SettingEngine
 	}
+	se.SetDTLSMinVersion(protocol.Version1_3)
+	se.SetDTLSMaxVersion(protocol.Version1_3)
+	se.SetDTLSEllipticCurves(elliptic.X25519MLKEM768)
+
 	c := &Client{
-		api:  api,
-		opts: opts,
+		api:       webrtc.NewAPI(webrtc.WithSettingEngine(se)),
+		address:   addressOf(publicKey.Bytes()),
+		publicKey: encode(publicKey.Bytes()),
+		opts:      opts,
 		httpClient: &http.Client{
 			Transport: &redirectCacheTransport{cache: make(map[string]redirectEntry)},
 		},
@@ -330,12 +315,12 @@ func New(optFuncs ...Option) (*Client, error) {
 	return c, nil
 }
 
-// Dial opens a connection to the peer identified by remotePubkey (base64url).
+// Dial opens a connection to the peer identified by remoteAddress.
 // setup is called before the offer is created; add data channels, media tracks,
 // and event handlers there. Dial returns after a verified answer is applied;
 // the returned PC may still be ICE/DTLS connecting. Use context.WithTimeout
 // to limit how long Dial waits for an authenticated answer.
-func (c *Client) Dial(ctx context.Context, remotePubkey string, setup func(*webrtc.PeerConnection)) (*webrtc.PeerConnection, error) {
+func (c *Client) Dial(ctx context.Context, remoteAddress string, setup func(*webrtc.PeerConnection)) (*webrtc.PeerConnection, error) {
 	if setup == nil {
 		return nil, fmt.Errorf("a data channel or media track must be set up")
 	}
@@ -350,24 +335,23 @@ func (c *Client) Dial(ctx context.Context, remotePubkey string, setup func(*webr
 		return nil, ctx.Err()
 	}
 
-	challenge := make([]byte, 32)
-	if _, err := rand.Read(challenge); err != nil {
-		return nil, fmt.Errorf("generating challenge: %w", err)
-	}
+	challengeBytes := make([]byte, challengeSize)
+	rand.Read(challengeBytes) // never fails
+	challenge := encode(challengeBytes)
 
-	pc, releaseICE, err := c.makePC(ctx, remotePubkey, challenge, "")
+	pc, releaseICE, err := c.makePC(ctx, remoteAddress, challenge, "")
 	if err != nil {
 		return nil, err
 	}
 
 	setup(pc)
 
-	offer, err := pc.CreateOffer(nil)
+	offerDesc, err := pc.CreateOffer(nil)
 	if err != nil {
 		pc.Close()
 		return nil, err
 	}
-	if err := pc.SetLocalDescription(offer); err != nil {
+	if err := pc.SetLocalDescription(offerDesc); err != nil {
 		pc.Close()
 		return nil, err
 	}
@@ -377,13 +361,19 @@ func (c *Client) Dial(ctx context.Context, remotePubkey string, setup func(*webr
 		return nil, fmt.Errorf("no local description after creating offer")
 	}
 
-	// Store in conns with offerSdp set before posting the offer, so that when
-	// the answer arrives on the SSE stream it can be verified immediately.
-	key := makeConnKey(remotePubkey, challenge)
-	state := &connState{pc: pc, authDone: make(chan error, 1), offerSdp: desc.SDP}
+	offer, offerHash, err := c.sealOffer(remoteAddress, desc.SDP, challenge)
+	if err != nil {
+		pc.Close()
+		return nil, err
+	}
+
+	// Store in conns before posting the offer, so that when the answer arrives
+	// on the SSE stream it can be verified immediately.
+	key := connKey{remoteAddress, challenge}
+	state := &connState{pc: pc, authDone: make(chan error, 1), offerHash: offerHash}
 	c.conns.Store(key, state)
 
-	if err := c.postOffer(ctx, remotePubkey, desc.SDP, challenge, currentTsBytes()); err != nil {
+	if err := c.post(ctx, remoteAddress, offer, ""); err != nil {
 		c.closeConnWithError(key, state, err)
 		return nil, err
 	}
@@ -428,7 +418,7 @@ func (c *Client) closeConnWithError(key connKey, state *connState, err error) {
 // releaseICE is called. Call releaseICE after the local description is set
 // and the offer/answer is sent to the remote peer. dialerToken is included
 // as ?t=<token> on outgoing ICE POST requests to route to the remote node.
-func (c *Client) makePC(ctx context.Context, remotePubkey string, challenge []byte, dialerToken string) (*webrtc.PeerConnection, func(), error) {
+func (c *Client) makePC(ctx context.Context, remoteAddress, challenge, dialerToken string) (*webrtc.PeerConnection, func(), error) {
 	pc, err := c.api.NewPeerConnection(c.opts.Configuration)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating peer connection: %w", err)
@@ -436,14 +426,14 @@ func (c *Client) makePC(ctx context.Context, remotePubkey string, challenge []by
 
 	var mu sync.Mutex
 	released := false
-	var pending []string
+	var pending []webrtc.ICECandidateInit
 
-	// send runs in its own goroutine so retry waits never block the SSE read
+	// send posts candidates together under one signature. It runs in its own goroutine so retry waits never block the SSE read
 	// loop or pion's candidate callback. Candidate order does not matter.
-	send := func(candidateJSON string) {
+	send := func(candidates ...webrtc.ICECandidateInit) {
 		go func() {
 			for attempt := 0; ; attempt++ {
-				err := c.postICE(ctx, remotePubkey, candidateJSON, challenge, dialerToken)
+				err := c.postCandidates(ctx, remoteAddress, candidates, challenge, dialerToken)
 				if err == nil || attempt >= len(iceRetryDelays) {
 					return
 				}
@@ -463,19 +453,14 @@ func (c *Client) makePC(ctx context.Context, remotePubkey string, challenge []by
 		if candidate == nil {
 			return
 		}
-		b, err := json.Marshal(candidate.ToJSON())
-		if err != nil {
-			return
-		}
-		j := string(b)
 		mu.Lock()
 		if !released {
-			pending = append(pending, j)
+			pending = append(pending, candidate.ToJSON())
 			mu.Unlock()
 			return
 		}
 		mu.Unlock()
-		send(j)
+		send(candidate.ToJSON())
 	})
 
 	return pc, func() {
@@ -488,67 +473,58 @@ func (c *Client) makePC(ctx context.Context, remotePubkey string, challenge []by
 		flushed := pending
 		pending = nil
 		mu.Unlock()
-		for _, j := range flushed {
-			send(j)
+		if len(flushed) > 0 {
+			send(flushed...)
 		}
 	}, nil
 }
 
-// signAndSend signs the given payload with the client's private key and sends
-// the message. msg.Sig must be empty; it is filled in by this function.
-// nodeToken, if non-empty, is appended as ?t=<token> to route to the remote node.
-func (c *Client) signAndSend(ctx context.Context, remotePubkey string, payload []byte, msg wireMessage, nodeToken string) error {
-	msg.Sig = base64.RawURLEncoding.EncodeToString(ed25519.Sign(c.opts.PrivateKey, payload))
-	return c.send(ctx, remotePubkey, msg, nodeToken)
-}
-
-func (c *Client) postOffer(ctx context.Context, remotePubkey, offerSdp string, challenge, ts []byte) error {
-	recipientBytes, err := base64.RawURLEncoding.DecodeString(remotePubkey)
-	if err != nil {
-		return fmt.Errorf("decoding remote pubkey: %w", err)
+// seal fills in the sender fields of msg and signs it.
+func (c *Client) seal(remoteAddress, challenge string, data any, msg wireMessage) (wire string, body []byte, err error) {
+	if msg.Data, err = json.Marshal(data); err != nil {
+		return "", nil, err
 	}
-	return c.signAndSend(ctx, remotePubkey, offerPayload(challenge, ts, recipientBytes, offerSdp), wireMessage{
-		From:      c.Pubkey(),
-		Data:      offerSdp,
-		Challenge: base64.RawURLEncoding.EncodeToString(challenge),
-		Ts:        base64.RawURLEncoding.EncodeToString(ts),
-		Token:     c.getNodeToken(),
-	}, "")
+	msg.From, msg.To, msg.Challenge = c.address, remoteAddress, challenge
+	if msg.Type != typeCandidate {
+		msg.Ts, msg.Key = time.Now().Unix(), c.publicKey
+	}
+	return seal(c.opts.PrivateKey, msg)
 }
 
-func (c *Client) postAnswer(ctx context.Context, remotePubkey, answerSdp string, challenge []byte, offerSdp, nodeToken string) error {
-	ts := currentTsBytes()
-	return c.signAndSend(ctx, remotePubkey, answerPayload(challenge, ts, offerSdp, answerSdp), wireMessage{
-		From:      c.Pubkey(),
-		Data:      answerSdp,
-		Challenge: base64.RawURLEncoding.EncodeToString(challenge),
-		Ts:        base64.RawURLEncoding.EncodeToString(ts),
-	}, nodeToken)
+// sealOffer returns the signed offer and the hash the answer must echo.
+func (c *Client) sealOffer(remoteAddress, sdp, challenge string) (wire, offerHash string, err error) {
+	wire, body, err := c.seal(remoteAddress, challenge, sdp, wireMessage{Type: typeOffer, Token: c.getNodeToken()})
+	return wire, hash(body), err
 }
 
-func (c *Client) postICE(ctx context.Context, remotePubkey, candidateJSON string, challenge []byte, nodeToken string) error {
-	return c.signAndSend(ctx, remotePubkey, icePayload(challenge, candidateJSON), wireMessage{
-		From:      c.Pubkey(),
-		Data:      candidateJSON,
-		Challenge: base64.RawURLEncoding.EncodeToString(challenge),
-	}, nodeToken)
-}
-
-func (c *Client) send(ctx context.Context, remotePubkey string, msg wireMessage, nodeToken string) error {
-	b, err := json.Marshal(msg)
+func (c *Client) postAnswer(ctx context.Context, offer receivedMessage, sdp string) error {
+	wire, _, err := c.seal(offer.From, offer.Challenge, sdp, wireMessage{Type: typeAnswer, OfferHash: hash(offer.body)})
 	if err != nil {
 		return err
 	}
-	body := base64.RawURLEncoding.EncodeToString(b)
-	if c.opts.OnSignal != nil {
-		c.opts.OnSignal(SignalEvent{SignalOutboundPOST, remotePubkey, body})
+	return c.post(ctx, offer.From, wire, offer.Token)
+}
+
+func (c *Client) postCandidates(ctx context.Context, remoteAddress string, candidates []webrtc.ICECandidateInit, challenge, nodeToken string) error {
+	wire, _, err := c.seal(remoteAddress, challenge, candidates, wireMessage{Type: typeCandidate})
+	if err != nil {
+		return err
 	}
-	url := c.opts.ServerURL + "/" + remotePubkey
+	return c.post(ctx, remoteAddress, wire, nodeToken)
+}
+
+// post sends a sealed message through the relay. nodeToken, if non-empty, is
+// appended as ?t=<token> to route to the remote node.
+func (c *Client) post(ctx context.Context, remoteAddress, body, nodeToken string) error {
+	if c.opts.OnSignal != nil {
+		c.opts.OnSignal(SignalEvent{SignalOutboundPOST, remoteAddress, body})
+	}
+	target := c.opts.ServerURL + "/" + remoteAddress
 	if nodeToken != "" {
-		url += "?t=" + nodeToken
+		target += "?t=" + url.QueryEscape(nodeToken)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		url, strings.NewReader(body))
+		target, strings.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -566,18 +542,14 @@ func (c *Client) send(ctx context.Context, remotePubkey string, msg wireMessage,
 // handleOffer verifies an incoming offer, checks AcceptConnection, creates a
 // PC, and sends an answer. Silently returns on any verification failure.
 // AcceptConnection is called after signature verification to prevent untrusted
-// pubkeys from driving policy decisions.
-func (c *Client) handleOffer(ctx context.Context, msg wireMessage, challenge []byte) {
-	tsBytes, err := base64.RawURLEncoding.DecodeString(msg.Ts)
-	if err != nil || parseTsBytes(tsBytes) == nil {
-		return
-	}
-
-	sender, sigBytes, err := parseSenderAndSig(msg.From, msg.Sig)
+// senders from driving policy decisions.
+func (c *Client) handleOffer(ctx context.Context, msg receivedMessage) {
+	remoteKey, err := msg.verifyWithKey()
 	if err != nil {
 		return
 	}
-	if !ed25519.Verify(sender, offerPayload(challenge, tsBytes, c.pubKeyRaw(), msg.Data), sigBytes) {
+	var offerSDP string
+	if json.Unmarshal(msg.Data, &offerSDP) != nil {
 		return
 	}
 
@@ -585,7 +557,7 @@ func (c *Client) handleOffer(ctx context.Context, msg wireMessage, challenge []b
 		return
 	}
 
-	pc, releaseICE, err := c.makePC(ctx, msg.From, challenge, msg.Token)
+	pc, releaseICE, err := c.makePC(ctx, msg.From, msg.Challenge, msg.Token)
 	if err != nil {
 		return
 	}
@@ -594,7 +566,7 @@ func (c *Client) handleOffer(ctx context.Context, msg wireMessage, challenge []b
 		c.opts.OnIncoming(pc, msg.From)
 	}
 
-	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: msg.Data}); err != nil {
+	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offerSDP}); err != nil {
 		pc.Close()
 		return
 	}
@@ -612,61 +584,60 @@ func (c *Client) handleOffer(ctx context.Context, msg wireMessage, challenge []b
 		pc.Close()
 		return
 	}
-	if err := c.postAnswer(ctx, msg.From, desc.SDP, challenge, msg.Data, msg.Token); err != nil {
+	if err := c.postAnswer(ctx, msg, desc.SDP); err != nil {
 		fmt.Println("failed to post answer:", err)
 		pc.Close()
 		return
 	}
 	releaseICE()
-	c.conns.Store(makeConnKey(msg.From, challenge), &connState{pc: pc, dialerToken: msg.Token})
+	c.conns.Store(connKey{msg.From, msg.Challenge}, &connState{pc: pc, remoteKey: remoteKey})
 }
 
-// handleAnswer verifies timestamp and signature (covering the full offer SDP),
-// then applies the remote description. Returns an error on any failure.
-func (c *Client) handleAnswer(state *connState, msg wireMessage, challenge []byte) error {
-	tsBytes, err := base64.RawURLEncoding.DecodeString(msg.Ts)
-	if err != nil || parseTsBytes(tsBytes) == nil {
-		return fmt.Errorf("answer timestamp invalid or out of window")
+// handleAnswer verifies the answer, including that it responds to the exact
+// offer we sent, then pins the remote key and applies the remote description.
+// Returns an error on any failure.
+func (c *Client) handleAnswer(state *connState, msg receivedMessage) error {
+	if msg.OfferHash != state.offerHash {
+		return fmt.Errorf("answer from %s is for a different offer", msg.From)
 	}
-	if state.offerSdp == "" {
-		return fmt.Errorf("no sent offer SDP when verifying answer")
-	}
-	sender, sigBytes, err := parseSenderAndSig(msg.From, msg.Sig)
+	remoteKey, err := msg.verifyWithKey()
 	if err != nil {
+		return fmt.Errorf("verifying answer from %s: %w", msg.From, err)
+	}
+	var sdp string
+	if err := json.Unmarshal(msg.Data, &sdp); err != nil {
+		return fmt.Errorf("parsing answer: %w", err)
+	}
+	if err := state.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: sdp}); err != nil {
 		return err
 	}
-	if !ed25519.Verify(sender, answerPayload(challenge, tsBytes, state.offerSdp, msg.Data), sigBytes) {
-		return fmt.Errorf("invalid answer signature from %s", msg.From)
-	}
-	if err := state.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeAnswer, SDP: msg.Data}); err != nil {
-		return err
-	}
+	state.remoteKey = remoteKey
 	sendAuth(state.authDone, nil)
 	return nil
 }
 
-// handleICE verifies the ICE candidate signature and adds the candidate.
-// Returns an error on any failure.
-func (c *Client) handleICE(pc *webrtc.PeerConnection, msg wireMessage, challenge []byte) error {
-	sender, sigBytes, err := parseSenderAndSig(msg.From, msg.Sig)
-	if err != nil {
-		return err
+// handleCandidates verifies the message with the session's pinned key and adds
+// its ICE candidates. Returns an error on any failure.
+func (c *Client) handleCandidates(state *connState, msg receivedMessage) error {
+	if err := msg.verify(state.remoteKey); err != nil {
+		return fmt.Errorf("verifying ICE candidates from %s: %w", msg.From, err)
 	}
-	if !ed25519.Verify(sender, icePayload(challenge, msg.Data), sigBytes) {
-		return fmt.Errorf("invalid ICE signature from %s", msg.From)
+	var candidates []webrtc.ICECandidateInit
+	if err := json.Unmarshal(msg.Data, &candidates); err != nil {
+		return fmt.Errorf("parsing ICE candidates: %w", err)
 	}
-	var init webrtc.ICECandidateInit
-	if err := json.Unmarshal([]byte(msg.Data), &init); err != nil {
-		return fmt.Errorf("parsing ICE candidate: %w", err)
+	for _, candidate := range candidates {
+		if err := state.pc.AddICECandidate(candidate); err != nil {
+			return err
+		}
 	}
-	return pc.AddICECandidate(init)
+	return nil
 }
 
 // Listen opens an authenticated SSE stream and delivers incoming messages
 // until ctx is cancelled. It reconnects automatically on transient failures.
 // Returns ctx.Err() when ctx is cancelled.
 func (c *Client) Listen(ctx context.Context) error {
-	path := "/" + c.Pubkey()
 	backoff := time.Duration(_ReconnectBaseMS) * time.Millisecond
 
 	go func() {
@@ -679,9 +650,8 @@ func (c *Client) Listen(ctx context.Context) error {
 			case <-ticker.C:
 				c.conns.Range(func(k, v any) bool {
 					state := v.(*connState)
-					switch state.pc.ConnectionState() {
-					case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
-						// A Failed PC still holds its ICE agent, DTLS/SCTP
+					if isDead(state.pc) {
+						// A dead PC still holds its ICE agent, DTLS/SCTP
 						// goroutines and sockets until Close is called. After the
 						// delete nothing in the library references it, so close it
 						// here. Close on an already-closed PC is a no-op.
@@ -697,7 +667,7 @@ func (c *Client) Listen(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := c.connectSSE(ctx, path)
+		err := c.connectSSE(ctx)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -715,6 +685,17 @@ func (c *Client) Listen(ctx context.Context) error {
 	}
 }
 
+// isDead reports whether pc can no longer carry traffic. pion leaves a PC in the
+// Connected state after the remote closes DTLS, until ICE times out, so the DTLS
+// state is checked too.
+func isDead(pc *webrtc.PeerConnection) bool {
+	switch pc.ConnectionState() {
+	case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
+		return true
+	}
+	return pc.SCTP().Transport().State() == webrtc.DTLSTransportStateClosed
+}
+
 // connectSSE opens one SSE connection and reads until it closes or ctx is
 // cancelled. Returns nil on clean close, error on failure.
 //
@@ -722,7 +703,7 @@ func (c *Client) Listen(ctx context.Context) error {
 // Dial callers can proceed, then re-locks before returning so the next
 // reconnect attempt starts gated. If the connection fails before the token
 // is received, sseGate remains locked throughout.
-func (c *Client) connectSSE(ctx context.Context, path string) error {
+func (c *Client) connectSSE(ctx context.Context) error {
 	unlocked := false
 	defer func() {
 		if unlocked {
@@ -730,13 +711,15 @@ func (c *Client) connectSSE(ctx context.Context, path string) error {
 			c.sseGate.Lock()
 		}
 	}()
-	tsBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(tsBytes, uint64(time.Now().Unix()))
-	sig := ed25519.Sign(c.opts.PrivateKey, ssePayload(tsBytes))
-	combined := append(sig, tsBytes...)
-
-	url := c.opts.ServerURL + path + "?sig=" + base64.RawURLEncoding.EncodeToString(combined)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	server, err := url.Parse(c.opts.ServerURL)
+	if err != nil {
+		return err
+	}
+	auth, err := listenAuth(c.opts.PrivateKey, strings.ToLower(server.Hostname()))
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.opts.ServerURL+"/listen", bytes.NewReader(auth))
 	if err != nil {
 		return err
 	}
@@ -768,50 +751,42 @@ func (c *Client) connectSSE(ctx context.Context, path string) error {
 			continue
 		}
 		if c.opts.OnSignal != nil {
-			c.opts.OnSignal(SignalEvent{SignalInboundSSE, c.Pubkey(), payload})
+			c.opts.OnSignal(SignalEvent{SignalInboundSSE, c.address, payload})
 		}
-		if err := c.handleSSEMessage(ctx, payload); err != nil {
-			return err
-		}
+		c.handleSSEMessage(ctx, payload)
 	}
 	return scanner.Err()
 }
 
-func (c *Client) handleSSEMessage(ctx context.Context, line string) error {
-	raw, err := base64.RawURLEncoding.DecodeString(line)
-	if err != nil {
-		return nil
+// handleSSEMessage dispatches one relayed message. Messages that do not belong
+// to a session are dropped. A message that does, but fails verification, closes
+// that session's PeerConnection.
+func (c *Client) handleSSEMessage(ctx context.Context, line string) {
+	msg, err := parse(line)
+	if err != nil || msg.To != c.address {
+		return
 	}
-	var msg wireMessage
-	if err := json.Unmarshal(raw, &msg); err != nil {
-		return nil
-	}
-	if msg.From == "" || msg.Data == "" || msg.Challenge == "" || msg.Sig == "" {
-		return nil
-	}
-	challenge, err := base64.RawURLEncoding.DecodeString(msg.Challenge)
-	if err != nil || len(challenge) != 32 {
-		return nil
+	if challenge, err := decode(msg.Challenge); err != nil || len(challenge) != challengeSize {
+		return
 	}
 
-	key := makeConnKey(msg.From, challenge)
+	key := connKey{msg.From, msg.Challenge}
 	val, known := c.conns.Load(key)
 	if !known {
-		c.handleOffer(ctx, msg, challenge)
-		return nil
+		if msg.Type == typeOffer {
+			c.handleOffer(ctx, msg)
+		}
+		return
 	}
 
 	state := val.(*connState)
-	if state.pc.RemoteDescription() == nil {
-		// Known session with no remote description: this is an answer to our offer.
-		if err := c.handleAnswer(state, msg, challenge); err != nil {
-			c.closeConnWithError(key, state, err)
-		}
-	} else {
-		// Remote description already set: this must be an ICE candidate.
-		if err := c.handleICE(state.pc, msg, challenge); err != nil {
-			c.closeConnWithError(key, state, err)
-		}
+	switch {
+	case msg.Type == typeAnswer && state.remoteKey == nil:
+		err = c.handleAnswer(state, msg)
+	case msg.Type == typeCandidate && state.remoteKey != nil:
+		err = c.handleCandidates(state, msg)
 	}
-	return nil
+	if err != nil {
+		c.closeConnWithError(key, state, err)
+	}
 }

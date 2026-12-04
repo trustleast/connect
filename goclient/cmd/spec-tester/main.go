@@ -1,12 +1,11 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -20,7 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 	connect "github.com/trustleast/connect/goclient"
 )
 
@@ -38,7 +37,7 @@ type check struct {
 func (c check) passed() bool { return c.Err == nil }
 
 type trial struct {
-	PubKey   string
+	Address  string
 	Checks   []check
 	TimedOut bool
 }
@@ -60,7 +59,7 @@ func (t trial) passed() bool {
 }
 
 func printTrial(t trial) {
-	fmt.Fprintf(os.Stderr, "--- TRIAL %s ---\n", t.PubKey)
+	fmt.Fprintf(os.Stderr, "--- TRIAL %s ---\n", t.Address)
 	for _, c := range t.Checks {
 		if c.passed() {
 			fmt.Fprintf(os.Stderr, "  [PASS] %s\n", c.Name)
@@ -110,7 +109,7 @@ type signalBus struct {
 	quiet     bool
 	mu        sync.Mutex
 	mailboxes map[string]*trialMailbox // challenge → mailbox
-	pending   map[string]string        // remotePubkey → challenge (inbound offers awaiting claim)
+	pending   map[string]string        // remoteAddress → challenge (inbound offers awaiting claim)
 }
 
 func newSignalBus(quiet bool) *signalBus {
@@ -122,9 +121,8 @@ func newSignalBus(quiet bool) *signalBus {
 }
 
 func (b *signalBus) observe(event connect.SignalEvent) {
-	var msg wireMessage
-	raw, err := base64.RawURLEncoding.DecodeString(event.Payload)
-	if err != nil || json.Unmarshal(raw, &msg) != nil || msg.Challenge == "" {
+	msg, err := parseWire(event.Payload)
+	if err != nil || msg.Challenge == "" {
 		return
 	}
 
@@ -133,7 +131,7 @@ func (b *signalBus) observe(event connect.SignalEvent) {
 		direction = "<"
 	}
 	if !b.quiet {
-		fmt.Printf("%s %s\n", direction, raw)
+		fmt.Printf("%s %s\n", direction, msg.body)
 	}
 
 	b.mu.Lock()
@@ -141,8 +139,8 @@ func (b *signalBus) observe(event connect.SignalEvent) {
 	if !exists {
 		mb = &trialMailbox{}
 		b.mailboxes[msg.Challenge] = mb
-		// Register inbound offers so OnIncoming can claim the mailbox by remotePubkey.
-		if event.Direction == connect.SignalInboundSSE && msg.Ts != "" {
+		// Register inbound offers so OnIncoming can claim the mailbox by remoteAddress.
+		if event.Direction == connect.SignalInboundSSE && msg.Type == "offer" {
 			b.pending[msg.From] = msg.Challenge
 		}
 	}
@@ -152,18 +150,18 @@ func (b *signalBus) observe(event connect.SignalEvent) {
 }
 
 // claimIncoming retrieves the mailbox for the offer that just arrived from
-// remotePubkey. Called synchronously in OnIncoming before the goroutine.
+// remoteAddress. Called synchronously in OnIncoming before the goroutine.
 // The mailbox is intentionally left in b.mailboxes so that subsequent events
 // (our answer, ICE candidates) are still routed to it. Call releaseMailbox
 // with the returned challenge when the trial goroutine exits.
-func (b *signalBus) claimIncoming(remotePubkey string) (*trialMailbox, string) {
+func (b *signalBus) claimIncoming(remoteAddress string) (*trialMailbox, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	challenge, ok := b.pending[remotePubkey]
+	challenge, ok := b.pending[remoteAddress]
 	if !ok {
 		return &trialMailbox{}, ""
 	}
-	delete(b.pending, remotePubkey)
+	delete(b.pending, remoteAddress)
 	return b.mailboxes[challenge], challenge
 }
 
@@ -181,7 +179,7 @@ func (b *signalBus) releaseMailbox(challenge string) {
 // one whose first event is our outbound offer. This distinguishes it from the
 // inbound mailbox, which begins with the remote's offer. Called after
 // client.Dial returns and after pong completes so all ICE has arrived.
-func (b *signalBus) claimOutbound(selfPubkey, remotePubkey string) *trialMailbox {
+func (b *signalBus) claimOutbound(selfAddress, remoteAddress string) *trialMailbox {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for challenge, mb := range b.mailboxes {
@@ -191,9 +189,9 @@ func (b *signalBus) claimOutbound(selfPubkey, remotePubkey string) *trialMailbox
 		}
 		first := events[0]
 		if first.event.Direction == connect.SignalOutboundPOST &&
-			first.event.RemotePubkey == remotePubkey &&
-			first.msg.From == selfPubkey &&
-			first.msg.Ts != "" {
+			first.event.RemoteAddress == remoteAddress &&
+			first.msg.From == selfAddress &&
+			first.msg.Type == "offer" {
 			delete(b.mailboxes, challenge)
 			return mb
 		}
@@ -218,7 +216,7 @@ func run() error {
 	provideServerURL := flag.String("provide-server-url", "", "connect relay URL")
 	trialTimeout := flag.Duration("timeout", 30*time.Second, "per-trial timeout")
 	dialTimeout := flag.Duration("dial-timeout", 10*time.Second, "per-dial signaling timeout")
-	privateKeyFlag := flag.String("private-key", "", "base64url-encoded ed25519 private key (32-byte seed or 64-byte key); generates a new key if not set")
+	privateKeyFlag := flag.String("private-key", "", "base64url-encoded ML-DSA-87 private key seed (32 bytes); generates a new key if not set")
 	continuous := flag.Bool("continuous", false, "keep running and validate all incoming connections; candidate command is not used")
 	flag.Parse()
 
@@ -255,18 +253,18 @@ func run() error {
 		connect.WithServerURL(*serverURL),
 		connect.WithPrivateKey(key),
 		connect.WithOnSignal(bus.observe),
-		connect.WithAcceptConnection(func(remotePubkey string) bool { return true }),
-		connect.WithOnIncoming(func(pc *webrtc.PeerConnection, remotePubkey string) {
+		connect.WithAcceptConnection(func(remoteAddress string) bool { return true }),
+		connect.WithOnIncoming(func(pc *webrtc.PeerConnection, remoteAddress string) {
 			// Claim the mailbox and wire the PC synchronously before spawning the
 			// goroutine so no events or state transitions can be missed.
-			mb, challenge := bus.claimIncoming(remotePubkey)
+			mb, challenge := bus.claimIncoming(remoteAddress)
 
 			inboundPongDone := make(chan error, 1)
 			label := uuid.New().String()
 			pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 				if state == webrtc.PeerConnectionStateConnected {
 					if *verbose {
-						fmt.Fprintf(os.Stderr, "peer connection state connected for inbound from %s\n", remotePubkey)
+						fmt.Fprintf(os.Stderr, "peer connection state connected for inbound from %s\n", remoteAddress)
 					}
 					dc, err := pc.CreateDataChannel(label, nil)
 					if err != nil {
@@ -281,7 +279,7 @@ func run() error {
 			go func() {
 				defer trialCancel()
 				defer bus.releaseMailbox(challenge)
-				results <- handleIncoming(trialCtx, client, bus, mb, inboundPongDone, remotePubkey, *dialTimeout, *verbose)
+				results <- handleIncoming(trialCtx, client, bus, mb, inboundPongDone, remoteAddress, *dialTimeout, *verbose)
 			}()
 		}),
 	)
@@ -290,7 +288,7 @@ func run() error {
 	}
 	defer client.Close()
 	if *verbose {
-		fmt.Fprintf(os.Stderr, "spec-tester listening pubkey=%s\n", client.Pubkey())
+		fmt.Fprintf(os.Stderr, "spec-tester listening address=%s\n", client.Address())
 	}
 
 	listenErr := make(chan error, 1)
@@ -308,7 +306,7 @@ func run() error {
 			candidateServerURL = *provideServerURL
 		}
 		go func() {
-			if err := runCandidateCommand(ctx, candidateServerURL, client.Pubkey()); err != nil {
+			if err := runCandidateCommand(ctx, candidateServerURL, client.Address()); err != nil {
 				fmt.Printf("candidate command failed: %v\n", err)
 				cancel()
 			}
@@ -333,12 +331,12 @@ func run() error {
 	return nil
 }
 
-func runCandidateCommand(ctx context.Context, serverURL string, pubkey string) error {
+func runCandidateCommand(ctx context.Context, serverURL string, address string) error {
 	candidateCmd := flag.Args()
 	if len(candidateCmd) == 0 {
 		return nil
 	}
-	candidateArgs := append(candidateCmd[1:], serverURL, pubkey)
+	candidateArgs := append(candidateCmd[1:], serverURL, address)
 	cmd := exec.CommandContext(ctx, candidateCmd[0], candidateArgs...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
@@ -356,10 +354,10 @@ func runCandidateCommand(ctx context.Context, serverURL string, pubkey string) e
 // Trial execution
 // ---------------------------------------------------------------------------
 
-func handleIncoming(ctx context.Context, client *connect.Client, bus *signalBus, inboundMb *trialMailbox, inboundPongDone <-chan error, remotePubkey string, dialTimeout time.Duration, verbose bool) trial {
-	t := trial{PubKey: remotePubkey}
+func handleIncoming(ctx context.Context, client *connect.Client, bus *signalBus, inboundMb *trialMailbox, inboundPongDone <-chan error, remoteAddress string, dialTimeout time.Duration, verbose bool) trial {
+	t := trial{Address: remoteAddress}
 	if verbose {
-		fmt.Fprintf(os.Stderr, "inbound offer accepted from %s\n", remotePubkey)
+		fmt.Fprintf(os.Stderr, "inbound offer accepted from %s\n", remoteAddress)
 	}
 
 	// inbound.pong: wait for the PC to connect and complete challenge/response.
@@ -367,11 +365,11 @@ func handleIncoming(ctx context.Context, client *connect.Client, bus *signalBus,
 	t.record("inbound.pong", err)
 	if err != nil {
 		t.TimedOut = ctx.Err() != nil
-		checkInboundSignaling(&t, inboundMb.snapshot(), client.Pubkey(), remotePubkey)
+		checkInboundSignaling(&t, inboundMb.snapshot(), client.Address(), remoteAddress)
 		return t
 	}
 
-	checkInboundSignaling(&t, inboundMb.snapshot(), client.Pubkey(), remotePubkey)
+	checkInboundSignaling(&t, inboundMb.snapshot(), client.Address(), remoteAddress)
 
 	// outbound.dial: the setup func passed to Dial is called synchronously before
 	// the offer is sent, so wiring wireChallenge there is race-free.
@@ -403,7 +401,7 @@ func handleIncoming(ctx context.Context, client *connect.Client, bus *signalBus,
 		fmt.Printf("Dialing back")
 	}
 
-	outPC, err := client.Dial(dialCtx, remotePubkey, setupConn)
+	outPC, err := client.Dial(dialCtx, remoteAddress, setupConn)
 	t.record("outbound.dial", err)
 	if err != nil {
 		t.TimedOut = dialCtx.Err() != nil || ctx.Err() != nil
@@ -419,8 +417,8 @@ func handleIncoming(ctx context.Context, client *connect.Client, bus *signalBus,
 	}
 
 	// Claim the outbound mailbox after pong so all ICE candidates have arrived.
-	outboundMb := bus.claimOutbound(client.Pubkey(), remotePubkey)
-	checkOutboundSignaling(&t, outboundMb.snapshot(), client.Pubkey(), remotePubkey)
+	outboundMb := bus.claimOutbound(client.Address(), remoteAddress)
+	checkOutboundSignaling(&t, outboundMb.snapshot(), client.Address(), remoteAddress)
 
 	return t
 }
@@ -430,7 +428,7 @@ func handleIncoming(ctx context.Context, client *connect.Client, bus *signalBus,
 // ---------------------------------------------------------------------------
 
 // checkInboundSignaling validates the exchange where the tester acted as answerer.
-func checkInboundSignaling(t *trial, events []observedSignal, selfPubkey, remotePubkey string) {
+func checkInboundSignaling(t *trial, events []observedSignal, selfAddress, remoteAddress string) {
 	var offer *wireMessage
 	var answer *wireMessage
 	var iceBeforeAnswer bool
@@ -439,14 +437,14 @@ func checkInboundSignaling(t *trial, events []observedSignal, selfPubkey, remote
 
 	for i := range events {
 		e := events[i]
-		if e.event.Direction == connect.SignalInboundSSE && e.msg.From == remotePubkey {
-			if offer == nil && e.msg.Ts != "" {
+		if e.event.Direction == connect.SignalInboundSSE && e.msg.From == remoteAddress {
+			if offer == nil && e.msg.Type == "offer" {
 				m := e.msg
 				offer = &m
 			}
 		}
-		if e.event.Direction == connect.SignalOutboundPOST && e.event.RemotePubkey == remotePubkey {
-			if e.msg.Ts != "" {
+		if e.event.Direction == connect.SignalOutboundPOST && e.event.RemoteAddress == remoteAddress {
+			if e.msg.Type == "answer" {
 				if answer == nil {
 					m := e.msg
 					answer = &m
@@ -470,7 +468,7 @@ func checkInboundSignaling(t *trial, events []observedSignal, selfPubkey, remote
 		t.record("inbound.ice", fmt.Errorf("skipped: no offer"))
 		return
 	}
-	t.record("inbound.offer", checkOfferValid(*offer, selfPubkey))
+	t.record("inbound.offer", checkOfferValid(*offer, selfAddress))
 
 	switch {
 	case iceBeforeAnswer:
@@ -487,11 +485,11 @@ func checkInboundSignaling(t *trial, events []observedSignal, selfPubkey, remote
 		t.record("inbound.answer", checkAnswerValid(*answer, *offer))
 	}
 
-	t.record("inbound.ice", checkICEsValid(outboundICE, offer.Challenge))
+	t.record("inbound.ice", checkICEsValid(outboundICE, *offer, answer))
 }
 
 // checkOutboundSignaling validates the exchange where the tester acted as dialer.
-func checkOutboundSignaling(t *trial, events []observedSignal, selfPubkey, remotePubkey string) {
+func checkOutboundSignaling(t *trial, events []observedSignal, selfAddress, remoteAddress string) {
 	var offer *wireMessage
 	var answer *wireMessage
 	var iceBeforeAnswer bool
@@ -501,18 +499,18 @@ func checkOutboundSignaling(t *trial, events []observedSignal, selfPubkey, remot
 	for i := range events {
 		e := events[i]
 		if e.event.Direction == connect.SignalOutboundPOST &&
-			e.event.RemotePubkey == remotePubkey &&
-			e.msg.From == selfPubkey {
-			if offer == nil && e.msg.Ts != "" {
+			e.event.RemoteAddress == remoteAddress &&
+			e.msg.From == selfAddress {
+			if offer == nil && e.msg.Type == "offer" {
 				m := e.msg
 				offer = &m
 			}
 		}
-		if e.event.Direction == connect.SignalInboundSSE && e.msg.From == remotePubkey {
+		if e.event.Direction == connect.SignalInboundSSE && e.msg.From == remoteAddress {
 			if offer == nil || e.msg.Challenge != offer.Challenge {
 				continue
 			}
-			if e.msg.Ts != "" {
+			if e.msg.Type == "answer" {
 				if answer == nil {
 					m := e.msg
 					answer = &m
@@ -536,7 +534,7 @@ func checkOutboundSignaling(t *trial, events []observedSignal, selfPubkey, remot
 		t.record("outbound.ice", fmt.Errorf("skipped: no offer"))
 		return
 	}
-	t.record("outbound.offer", checkOfferValid(*offer, remotePubkey))
+	t.record("outbound.offer", checkOfferValid(*offer, remoteAddress))
 
 	switch {
 	case iceBeforeAnswer:
@@ -553,152 +551,148 @@ func checkOutboundSignaling(t *trial, events []observedSignal, selfPubkey, remot
 		t.record("outbound.answer", checkAnswerValid(*answer, *offer))
 	}
 
-	t.record("outbound.ice", checkICEsValid(inboundICE, offer.Challenge))
+	t.record("outbound.ice", checkICEsValid(inboundICE, *offer, answer))
 }
 
 // ---------------------------------------------------------------------------
 // Per-message validation
 // ---------------------------------------------------------------------------
 
-func checkOfferValid(msg wireMessage, recipientPubkey string) error {
+func checkOfferValid(msg wireMessage, recipient string) error {
 	challenge, err := base64.RawURLEncoding.DecodeString(msg.Challenge)
 	if err != nil || len(challenge) != 32 {
 		return fail("offer.challenge", "challenge was not 32 base64url bytes")
 	}
-	ts, err := base64.RawURLEncoding.DecodeString(msg.Ts)
-	if err != nil || len(ts) != 8 {
-		return fail("offer.timestamp", "timestamp was not 8 base64url bytes")
+	if msg.To != recipient {
+		return fail("offer.recipient", "offer is addressed to %q, want %q", msg.To, recipient)
 	}
-	if err := checkTsWindow(ts, "offer"); err != nil {
-		return err
-	}
-	recipient, err := base64.RawURLEncoding.DecodeString(recipientPubkey)
-	if err != nil {
-		return fail("offer.recipient", "recipient pubkey invalid: %v", err)
-	}
-	sender, sig, err := senderAndSig(msg)
-	if err != nil {
-		return err
-	}
-	if !ed25519.Verify(sender, offerPayload(challenge, ts, recipient, msg.Data), sig) {
-		return fail("offer.signature", "offer signature did not verify over challenge, timestamp, recipient, and SDP")
-	}
-	return nil
+	return checkSDPMessage(msg, "connect.offer.v2")
 }
 
 func checkAnswerValid(answer, offer wireMessage) error {
 	if answer.Challenge != offer.Challenge {
 		return fail("answer.challenge", "answer challenge does not match offer challenge")
 	}
-	challenge, err := base64.RawURLEncoding.DecodeString(answer.Challenge)
-	if err != nil || len(challenge) != 32 {
-		return fail("answer.challenge", "challenge was not 32 base64url bytes")
+	if answer.From != offer.To || answer.To != offer.From {
+		return fail("answer.recipient", "answer does not go from the offer's recipient back to its sender")
 	}
-	ts, err := base64.RawURLEncoding.DecodeString(answer.Ts)
-	if err != nil || len(ts) != 8 {
-		return fail("answer.timestamp", "timestamp was not 8 base64url bytes")
+	sum := sha256.Sum256([]byte(offer.body))
+	if answer.OfferHash != base64.RawURLEncoding.EncodeToString(sum[:]) {
+		return fail("answer.offer-hash", "answer does not cover the exact offer sent over signaling")
 	}
-	if err := checkTsWindow(ts, "answer"); err != nil {
-		return err
+	return checkSDPMessage(answer, "connect.answer.v2")
+}
+
+// checkSDPMessage validates what offers and answers have in common: a fresh
+// timestamp, a public key that hashes to the sender's address, a valid
+// signature, and an SDP string.
+func checkSDPMessage(msg wireMessage, sigContext string) error {
+	if d := time.Now().Unix() - msg.Ts; d < -tsWindowSecs || d > tsWindowSecs {
+		return fail(msg.Type+".timestamp", "timestamp is %ds outside ±%ds window", d, tsWindowSecs)
 	}
-	sender, sig, err := senderAndSig(answer)
+	key, err := senderKey(msg)
 	if err != nil {
 		return err
 	}
-	if !ed25519.Verify(sender, answerPayload(challenge, ts, offer.Data, answer.Data), sig) {
-		return fail("answer.signature", "answer signature did not verify over offer SDP and answer SDP")
+	if err := checkSignature(msg, key, sigContext); err != nil {
+		return err
+	}
+	var sdp string
+	if err := json.Unmarshal(msg.Data, &sdp); err != nil {
+		return fail(msg.Type+".data", "data is not an SDP string: %v", err)
 	}
 	return nil
 }
 
-func checkICEsValid(msgs []wireMessage, expectedChallenge string) error {
+// checkICEsValid validates candidate messages, which all come from one side of
+// the session and must verify with the key that side sent in its offer or answer.
+func checkICEsValid(msgs []wireMessage, offer wireMessage, answer *wireMessage) error {
 	for _, msg := range msgs {
-		if msg.Ts != "" {
-			return fail("ice.no-timestamp", "ICE candidate must not carry a ts field")
+		if msg.Type != "candidate" {
+			return fail("ice.type", "unexpected message type %q", msg.Type)
 		}
-		if msg.Challenge != expectedChallenge {
+		if msg.Ts != 0 || msg.Key != "" {
+			return fail("ice.fields", "ICE candidates must not carry ts or key")
+		}
+		if msg.Challenge != offer.Challenge {
 			return fail("ice.challenge", "ICE challenge does not match session challenge")
 		}
-		challenge, err := base64.RawURLEncoding.DecodeString(msg.Challenge)
-		if err != nil || len(challenge) != 32 {
-			return fail("ice.challenge", "challenge was not 32 base64url bytes")
+		if answer == nil || msg.From != answer.From || msg.To != answer.To {
+			return fail("ice.sender", "ICE candidate does not match the answer's sender and recipient")
 		}
-		sender, sig, err := senderAndSig(msg)
+		key, err := senderKey(*answer)
 		if err != nil {
 			return err
 		}
-		if !ed25519.Verify(sender, icePayload(challenge, msg.Data), sig) {
-			return fail("ice.signature", "ICE signature did not verify over challenge and candidate JSON")
+		if err := checkSignature(msg, key, "connect.ice.v2"); err != nil {
+			return err
+		}
+		var candidates []webrtc.ICECandidateInit
+		if err := json.Unmarshal(msg.Data, &candidates); err != nil || len(candidates) == 0 {
+			return fail("ice.data", "data is not a non-empty array of candidates: %v", err)
 		}
 	}
 	return nil
 }
 
 // ---------------------------------------------------------------------------
-// Wire message and payload construction
+// Wire message parsing and signatures
 // ---------------------------------------------------------------------------
-
-type wireMessage struct {
-	From      string `json:"from"`
-	Data      string `json:"data"`
-	Challenge string `json:"challenge"`
-	Ts        string `json:"ts,omitempty"`
-	Sig       string `json:"sig"`
-}
-
-func offerPayload(challenge, ts, answererPubkey []byte, offerSdp string) []byte {
-	var b bytes.Buffer
-	b.WriteString("connect.offer.v1\x00")
-	b.Write(challenge)
-	b.Write(ts)
-	b.Write(answererPubkey)
-	b.WriteString(offerSdp)
-	return b.Bytes()
-}
-
-func answerPayload(challenge, ts []byte, offerSdp, answerSdp string) []byte {
-	var b bytes.Buffer
-	b.WriteString("connect.answer.v1\x00")
-	b.Write(challenge)
-	b.Write(ts)
-	b.WriteString(offerSdp)
-	b.WriteByte(0)
-	b.WriteString(answerSdp)
-	return b.Bytes()
-}
-
-func icePayload(challenge []byte, candidateJSON string) []byte {
-	var b bytes.Buffer
-	b.WriteString("connect.ice.v1\x00")
-	b.Write(challenge)
-	b.WriteString(candidateJSON)
-	return b.Bytes()
-}
 
 const tsWindowSecs = 30
 
-func checkTsWindow(ts []byte, kind string) error {
-	v := int64(binary.BigEndian.Uint64(ts))
-	diff := time.Now().Unix() - v
-	if diff < 0 {
-		diff = -diff
-	}
-	if diff > tsWindowSecs {
-		return fail(kind+".timestamp", "%s timestamp is %ds outside ±%ds window", kind, diff, tsWindowSecs)
-	}
-	return nil
+type wireMessage struct {
+	Type      string          `json:"type"`
+	From      string          `json:"from"`
+	To        string          `json:"to"`
+	Challenge string          `json:"challenge"`
+	Data      json.RawMessage `json:"data"`
+	Ts        int64           `json:"ts"`
+	Key       string          `json:"key"`
+	OfferHash string          `json:"offerHash"`
+
+	body string // the signed JSON, exactly as sent
+	sig  string
 }
 
-func senderAndSig(msg wireMessage) (ed25519.PublicKey, []byte, error) {
-	sender, err := base64.RawURLEncoding.DecodeString(msg.From)
-	if err != nil || len(sender) != ed25519.PublicKeySize {
-		return nil, nil, fail("wire.from", "sender pubkey was not valid base64url ed25519 public key")
+// parseWire splits base64url(signature) "." JSON.
+func parseWire(payload string) (wireMessage, error) {
+	var msg wireMessage
+	sig, body, ok := strings.Cut(payload, ".")
+	if !ok {
+		return msg, fail("wire.format", "message has no signature separator")
 	}
-	sig, err := base64.RawURLEncoding.DecodeString(msg.Sig)
-	if err != nil || len(sig) != ed25519.SignatureSize {
-		return nil, nil, fail("wire.signature", "signature was not valid base64url ed25519 signature")
+	err := json.Unmarshal([]byte(body), &msg)
+	msg.sig, msg.body = sig, body
+	return msg, err
+}
+
+// senderKey returns the public key carried by an offer or answer.
+func senderKey(msg wireMessage) (*mldsa.PublicKey, error) {
+	b, err := base64.RawURLEncoding.DecodeString(msg.Key)
+	if err != nil {
+		return nil, fail("wire.key", "public key is not base64url: %v", err)
 	}
-	return ed25519.PublicKey(sender), sig, nil
+	sum := sha256.Sum256(b)
+	if base64.RawURLEncoding.EncodeToString(sum[:]) != msg.From {
+		return nil, fail("wire.from", "public key does not hash to the sender address")
+	}
+	key, err := mldsa.NewPublicKey(mldsa.MLDSA87(), b)
+	if err != nil {
+		return nil, fail("wire.key", "not an ML-DSA-87 public key: %v", err)
+	}
+	return key, nil
+}
+
+func checkSignature(msg wireMessage, key *mldsa.PublicKey, sigContext string) error {
+	sig, err := base64.RawURLEncoding.DecodeString(msg.sig)
+	if err != nil {
+		return fail("wire.signature", "signature is not base64url: %v", err)
+	}
+	if err := mldsa.Verify(key, []byte(msg.body), sig, &mldsa.Options{Context: sigContext}); err != nil {
+		return fail(msg.Type+".signature", "signature did not verify over the message JSON")
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -766,21 +760,13 @@ func fail(section, format string, args ...any) error {
 	return fmt.Errorf("[%s] %s", section, fmt.Sprintf(format, args...))
 }
 
-func getPrivateKey(keyData string) (ed25519.PrivateKey, error) {
-	if keyData != "" {
-		keyBytes, err := base64.RawURLEncoding.DecodeString(keyData)
-		if err != nil {
-			return nil, fmt.Errorf("decoding -private-key: %w", err)
-		}
-		switch len(keyBytes) {
-		case ed25519.SeedSize:
-			return ed25519.NewKeyFromSeed(keyBytes), nil
-		case ed25519.PrivateKeySize:
-			return ed25519.PrivateKey(keyBytes), nil
-		default:
-			return nil, fmt.Errorf("-private-key must be 32 bytes (seed) or 64 bytes, got %d", len(keyBytes))
-		}
+func getPrivateKey(keyData string) (*mldsa.PrivateKey, error) {
+	if keyData == "" {
+		return mldsa.GenerateKey(mldsa.MLDSA87())
 	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
-	return priv, err
+	seed, err := base64.RawURLEncoding.DecodeString(keyData)
+	if err != nil {
+		return nil, fmt.Errorf("decoding -private-key: %w", err)
+	}
+	return mldsa.NewPrivateKey(mldsa.MLDSA87(), seed)
 }

@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 	connect "github.com/trustleast/connect/goclient"
 )
 
@@ -23,10 +23,10 @@ func run() error {
 
 	args := flag.Args()
 	if len(args) != 2 {
-		return fmt.Errorf("usage: spec-candidate serverURL remote-pubkey")
+		return fmt.Errorf("usage: spec-candidate serverURL remote-address")
 	}
 	serverURL := args[0]
-	remotePubkey := args[1]
+	remoteAddress := args[1]
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -34,10 +34,10 @@ func run() error {
 	inboundDone := make(chan error, 1)
 	client, err := connect.New(
 		connect.WithServerURL(serverURL),
-		connect.WithAcceptConnection(func(remotePubkey string) bool {
+		connect.WithAcceptConnection(func(remoteAddress string) bool {
 			return true
 		}),
-		connect.WithOnIncoming(func(pc *webrtc.PeerConnection, remotePubkey string) {
+		connect.WithOnIncoming(func(pc *webrtc.PeerConnection, remoteAddress string) {
 			pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 				respondToChallenge(dc, inboundDone)
 			})
@@ -54,7 +54,7 @@ func run() error {
 	}()
 
 	outboundDone := make(chan error, 1)
-	pc, err := client.Dial(ctx, remotePubkey, func(pc *webrtc.PeerConnection) {
+	pc, err := client.Dial(ctx, remoteAddress, func(pc *webrtc.PeerConnection) {
 		pc.CreateDataChannel("test", nil)
 		pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 			respondToChallenge(dc, outboundDone)

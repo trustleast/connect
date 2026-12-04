@@ -3,8 +3,6 @@ package connect
 import (
 	"bufio"
 	"bytes"
-	"crypto/ed25519"
-	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -32,12 +30,10 @@ func TestSingleNode(t *testing.T) {
 	srv := httptest.NewServer(newServer(t.Context(), nil))
 	defer srv.Close()
 
-	pub, _, err := ed25519.GenerateKey(nil)
-	assertEqual(t, err, nil)
-	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+	pubStr := keyAddress(newTestKey(t))
 
-	t.Run("GET_reaches_handler", func(t *testing.T) {
-		resp, err := http.Get(srv.URL + "/" + pubStr)
+	t.Run("listen_reaches_handler", func(t *testing.T) {
+		resp, err := http.Post(srv.URL+_ListenPath, "", nil)
 		assertEqual(t, err, nil)
 		resp.Body.Close()
 		assertEqual(t, resp.StatusCode, http.StatusUnauthorized)
@@ -64,13 +60,11 @@ func TestProxyOnMiss(t *testing.T) {
 	defer nodeA.Close()
 
 	// Open an SSE stream on nodeB.
-	_, priv, err := ed25519.GenerateKey(nil)
-	assertEqual(t, err, nil)
+	priv := newTestKey(t)
 	sse := connectSSE(t, nodeB.URL, priv)
 	defer sse.Body.Close()
 
-	pub := priv.Public().(ed25519.PublicKey)
-	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+	pubStr := keyAddress(priv)
 
 	// Inject peer state into nodeA's gossip so it knows nodeB claims this key.
 	sA.gossip.injectPeer(pubStr, nodeB.URL)
@@ -111,10 +105,8 @@ func TestProxyLoopPrevention(t *testing.T) {
 	srv := httptest.NewServer(s)
 	defer srv.Close()
 
-	_, priv, err := ed25519.GenerateKey(nil)
-	assertEqual(t, err, nil)
-	pub := priv.Public().(ed25519.PublicKey)
-	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+	priv := newTestKey(t)
+	pubStr := keyAddress(priv)
 	s.gossip.injectPeer(pubStr, "http://127.0.0.1:19999") // unreachable
 
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/"+pubStr, bytes.NewReader(testSDP))
@@ -146,10 +138,8 @@ func TestTokenBypassGossip(t *testing.T) {
 	nodeA := httptest.NewServer(sA)
 	defer nodeA.Close()
 
-	_, priv, err := ed25519.GenerateKey(nil)
-	assertEqual(t, err, nil)
-	pub := priv.Public().(ed25519.PublicKey)
-	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+	priv := newTestKey(t)
+	pubStr := keyAddress(priv)
 
 	// Open SSE on node B — the node token is emitted as the first SSE event.
 	sse := connectSSE(t, bURL, priv)
@@ -206,10 +196,8 @@ func TestStaleTokenFallsBackToGossip(t *testing.T) {
 	nodeA := httptest.NewServer(sA)
 	defer nodeA.Close()
 
-	_, priv, err := ed25519.GenerateKey(nil)
-	assertEqual(t, err, nil)
-	pub := priv.Public().(ed25519.PublicKey)
-	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+	priv := newTestKey(t)
+	pubStr := keyAddress(priv)
 
 	sse := connectSSE(t, nodeB.URL, priv)
 	defer sse.Body.Close()
@@ -258,9 +246,8 @@ func TestDirectoryProxyMarksInternalRelay(t *testing.T) {
 	defer holder.Close()
 
 	s := newServer(t.Context(), newTestPeerProvider())
-	_, priv, err := ed25519.GenerateKey(nil)
-	assertEqual(t, err, nil)
-	pubStr := base64.RawURLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
+	priv := newTestKey(t)
+	pubStr := keyAddress(priv)
 	s.gossip.dir.set(pubStr, holder.URL)
 
 	req := httptest.NewRequest(http.MethodPost, "/"+pubStr, bytes.NewReader(testSDP))

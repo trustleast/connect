@@ -9,7 +9,7 @@ import (
 	"github.com/FastFilter/xorfilter"
 )
 
-// hub manages live SSE connections keyed by base64url public key.
+// hub manages live SSE connections keyed by client address.
 // At most one connection per key; registering a second closes the first.
 //
 // sync.Map is used because the access pattern is write-once-per-connection,
@@ -117,7 +117,7 @@ func (h *hub) deliver(pubkey string, frame []byte) bool {
 	return true
 }
 
-// pubkeyToUint64 maps a base64url-encoded ed25519 public key to a uint64 for
+// pubkeyToUint64 maps a client address to a uint64 for
 // the BinaryFuse filter. Inlined FNV-1a avoids allocating a hash.Hash object.
 func pubkeyToUint64(b64key string) uint64 {
 	const (

@@ -3,7 +3,7 @@
 > [!WARNING]
 > The authentication flow in this library is experimental. It has not been professionally audited or formally verified. Review the design and use it at your own risk.
 
-A browser WebRTC client that uses Ed25519 keys as peer identities. Signaling goes through a [Connect](https://github.com/trustleast/connect) relay. The library treats that relay as untrusted. It signs every offer, answer, and ICE candidate, and it verifies each one before it reaches WebRTC. A malicious relay cannot impersonate a peer or put itself in the middle of the connection.
+A browser WebRTC client that uses post-quantum ML-DSA-87 keys as peer identities. Signaling goes through a [Connect](https://github.com/trustleast/connect) relay. The library treats that relay as untrusted. It signs every offer, answer, and ICE candidate, and it verifies each one before it reaches WebRTC. A malicious relay cannot impersonate a peer or put itself in the middle of the connection.
 
 You get back a normal `RTCPeerConnection`. The library does not wrap data channels or media tracks.
 
@@ -13,7 +13,7 @@ You get back a normal `RTCPeerConnection`. The library does not wrap data channe
 npm install @trustleast/connect
 ```
 
-The library needs a runtime with WebRTC and Ed25519 in WebCrypto (`crypto.subtle`). Current Chrome, Firefox, and Safari support both.
+The library needs ML-DSA in WebCrypto (`crypto.subtle`) and DTLS 1.3 in WebRTC. Chrome 155 and later support both. Firefox and Safari do not support ML-DSA yet.
 
 ## Quick start
 
@@ -26,10 +26,10 @@ const client = await ConnectClient.create({
   serverUrl: "https://signal.example.com",
 
   // Decide who may connect. If you leave this unset, all offers are dropped.
-  acceptConnection: (remoteKey) => true,
+  acceptConnection: (remoteAddress) => true,
 
   // Attach handlers before the answer is sent.
-  onIncoming: (pc, remoteKey) => {
+  onIncoming: (pc, remoteAddress) => {
     pc.ondatachannel = ({ channel }) => {
       channel.onmessage = ({ data }) => {
         if (data === "ping") channel.send("pong");
@@ -39,7 +39,7 @@ const client = await ConnectClient.create({
 });
 
 // Share this so other peers can dial you.
-console.log(client.pubkey);
+console.log(client.address);
 ```
 
 ### Dial a peer
@@ -51,18 +51,9 @@ const client = await ConnectClient.create({
   serverUrl: "https://signal.example.com",
 });
 
-// Convert the peer's base64url pubkey string to a CryptoKey.
-const remoteKey = await crypto.subtle.importKey(
-  "raw",
-  base64UrlDecode(remotePubkey),
-  "Ed25519",
-  true,
-  ["verify"],
-);
-
 try {
   const pc = await client.dial(
-    remoteKey,
+    remoteAddress,
     (pc) => {
       // Add data channels and tracks here, before the offer is created.
       const dc = pc.createDataChannel("chat");
@@ -77,13 +68,6 @@ try {
   }
   throw err;
 }
-
-function base64UrlDecode(s: string): Uint8Array {
-  const b64 = s.replace(/-/g, "+").replace(/_/g, "/");
-  return Uint8Array.from(atob(b64 + "=".repeat((4 - (s.length % 4)) % 4)), (c) =>
-    c.charCodeAt(0),
-  );
-}
 ```
 
 `dial` resolves after the library verifies and applies the answer. ICE and DTLS can still be in progress at that time. Use the data channel `open` event or `pc.onconnectionstatechange` to know when the connection is usable.
@@ -97,25 +81,25 @@ Creates a client and opens an authenticated SSE stream to the relay. If the stre
 | Option | Type | Description |
 | --- | --- | --- |
 | `serverUrl` | `string` | Base URL of the signaling relay. Required. |
-| `keyPair` | `CryptoKeyPair` | Ed25519 identity to use. If unset, the client generates a new non-extractable key pair, so the identity changes on each page load. |
+| `keyPair` | `CryptoKeyPair` | ML-DSA-87 identity to use. If unset, the client generates a new non-extractable key pair, so the identity changes on each page load. |
 | `rtcConfiguration` | `RTCConfiguration` | Passed to every `RTCPeerConnection`. The default uses Cloudflare and Google STUN servers. Add TURN servers here if peers are behind restrictive NATs. |
-| `acceptConnection` | `(remoteKey: CryptoKey) => boolean \| Promise<boolean>` | Called after the library verifies an offer's signature and timestamp, before it creates a PeerConnection. Return `false` to drop the offer. The dialer gets no response, so it cannot learn that your key is online. If unset, all incoming offers are dropped. |
-| `onIncoming` | `(pc: RTCPeerConnection, remoteKey: CryptoKey) => void` | Called for each accepted offer, before the answer is sent. Attach `ondatachannel` and `ontrack` handlers here. |
+| `acceptConnection` | `(remoteAddress: string) => boolean \| Promise<boolean>` | Called after the library verifies an offer's signature and timestamp, before it creates a PeerConnection. Return `false` to drop the offer. The dialer gets no response, so it cannot learn that your address is online. If unset, all incoming offers are dropped. |
+| `onIncoming` | `(pc: RTCPeerConnection, remoteAddress: string) => void` | Called for each accepted offer, before the answer is sent. Attach `ondatachannel` and `ontrack` handlers here. |
 | `onSignal` | `(event: SignalEvent) => void` | Read-only observer for every raw signaling payload sent or received. Use it for debugging. |
 
 To keep the same identity across sessions, generate a key pair once and store it, for example in IndexedDB:
 
 ```ts
-const keyPair = await crypto.subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+const keyPair = await crypto.subtle.generateKey("ML-DSA-87", false, ["sign", "verify"]);
 ```
 
-### `client.pubkey: string`
+### `client.address: string`
 
-The base64url-encoded raw Ed25519 public key for this client. Other peers dial this value.
+The base64url-encoded SHA-256 hash of this client's public key. Other peers dial this value and use it in allowlists.
 
-### `client.dial(remoteKey, setup, init?): Promise<RTCPeerConnection>`
+### `client.dial(remoteAddress, setup, init?): Promise<RTCPeerConnection>`
 
-Dials the peer that owns `remoteKey`.
+Dials the peer at `remoteAddress`.
 
 - `setup(pc)` runs before the offer is created. Add data channels, tracks, and event handlers in it. It can be async.
 - `init.signal` is an optional `AbortSignal` that cancels the dial.
@@ -124,8 +108,8 @@ The promise rejects with a `DialError`. Its `code` is one of:
 
 | Code | Meaning |
 | --- | --- |
-| `peer-not-connected` | The relay has no active listener for that pubkey. |
-| `auth-failed` | The answer or an ICE candidate failed verification. The PeerConnection is closed. |
+| `peer-not-connected` | The relay has no active listener for that address. |
+| `auth-failed` | The answer or an ICE candidate failed verification, or the connection did not use DTLS 1.3. The PeerConnection is closed. |
 | `signaling-failed` | The relay request failed, the dial was aborted, or the client was closed. |
 
 ### `client.close(): void`
@@ -137,7 +121,8 @@ Closes the SSE stream and every PeerConnection that the client owns.
 - The library verifies every signature before it calls `setRemoteDescription` or `addIceCandidate`. WebRTC never parses unauthenticated SDP.
 - Each dial uses a new random 32-byte challenge. Answers and ICE candidates must echo it.
 - Offer and answer timestamps must be within ±30 seconds of local time. Keep device clocks synced.
-- The DTLS fingerprints are inside the signed SDPs. This binds the WebRTC session to the Ed25519 identities.
+- The DTLS fingerprints are inside the signed SDPs. This binds the WebRTC session to the ML-DSA identities.
+- Connections that do not use DTLS 1.3 are closed. The DTLS certificate is still a classical P-256 key. See [post-quantum status](https://github.com/trustleast/connect/blob/main/connection-flow.md#post-quantum-status).
 - If any check fails, the library closes the PeerConnection. It does not report a separate error to the remote peer. The application sees the connection close.
 
 The full protocol and security argument are in [connection-flow.md](https://github.com/trustleast/connect/blob/main/connection-flow.md).

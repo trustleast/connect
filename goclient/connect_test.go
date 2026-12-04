@@ -2,20 +2,34 @@ package connect
 
 import (
 	"context"
+	"crypto/mldsa"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 )
 
-// newTestRelay starts a minimal in-process relay: GET /{pubkey} opens an SSE
-// stream whose first data line is an empty routing token, and POST /{pubkey}
+func TestMain(m *testing.M) {
+	connCleanupInterval = 100 * time.Millisecond
+	os.Exit(m.Run())
+}
+
+// waitListening blocks until c has an open SSE stream.
+func waitListening(c *Client) {
+	c.sseGate.Lock()
+	//nolint:SA2001
+	c.sseGate.Unlock()
+}
+
+// newTestRelay starts a minimal in-process relay: POST /listen opens an
+// SSE stream whose first data line is an empty routing token, and POST /{address}
 // forwards the body to that stream. It does not check SSE auth.
 func newTestRelay(t *testing.T) *httptest.Server {
 	t.Helper()
@@ -23,17 +37,19 @@ func newTestRelay(t *testing.T) *httptest.Server {
 	streams := map[string]chan string{}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		pubkey := strings.TrimPrefix(r.URL.Path, "/")
-		switch r.Method {
-		case http.MethodGet:
+		body, _ := io.ReadAll(r.Body)
+		address := strings.TrimPrefix(r.URL.Path, "/")
+		switch address {
+		case "listen":
+			address = addressOf(body[:mldsa.MLDSA87PublicKeySize])
 			ch := make(chan string, 64)
 			mu.Lock()
-			streams[pubkey] = ch
+			streams[address] = ch
 			mu.Unlock()
 			defer func() {
 				mu.Lock()
-				if streams[pubkey] == ch {
-					delete(streams, pubkey)
+				if streams[address] == ch {
+					delete(streams, address)
 				}
 				mu.Unlock()
 			}()
@@ -49,10 +65,9 @@ func newTestRelay(t *testing.T) *httptest.Server {
 					w.(http.Flusher).Flush()
 				}
 			}
-		case http.MethodPost:
-			body, _ := io.ReadAll(r.Body)
+		default:
 			mu.Lock()
-			ch, ok := streams[pubkey]
+			ch, ok := streams[address]
 			mu.Unlock()
 			if !ok {
 				http.NotFound(w, r)
@@ -108,10 +123,6 @@ func connCount(c *Client) int {
 // Failed. Before the fix the cleanup sweep only removed it from conns, which
 // left its ICE agent, DTLS/SCTP goroutines and sockets alive.
 func TestFailedIncomingConnClosed(t *testing.T) {
-	prev := connCleanupInterval
-	connCleanupInterval = 100 * time.Millisecond
-	t.Cleanup(func() { connCleanupInterval = prev })
-
 	relay := newTestRelay(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -119,11 +130,7 @@ func TestFailedIncomingConnClosed(t *testing.T) {
 	incoming := make(chan *webrtc.PeerConnection, 1)
 	var sawFailed sync.Once
 	failed := make(chan struct{})
-	// The answerer ignores the dialer's DTLS close_notify, as if that packet
-	// were lost. pion then has to detect the loss through ICE consent, which
-	// is the path that ends in Failed rather than Closed.
-	answerer := newTestClient(t, relay.URL,
-		func(se *webrtc.SettingEngine) { se.DisableCloseByDTLS(true) },
+	answerer := newTestClient(t, relay.URL, nil,
 		WithAcceptConnection(func(string) bool { return true }),
 		WithOnIncoming(func(pc *webrtc.PeerConnection, _ string) {
 			pc.OnConnectionStateChange(func(s webrtc.PeerConnectionState) {
@@ -137,10 +144,11 @@ func TestFailedIncomingConnClosed(t *testing.T) {
 	dialer := newTestClient(t, relay.URL, nil)
 	go answerer.Listen(ctx)
 	go dialer.Listen(ctx)
+	waitListening(answerer)
 
 	dialCtx, dialCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer dialCancel()
-	dialerPC, err := dialer.Dial(dialCtx, answerer.Pubkey(), func(pc *webrtc.PeerConnection) {
+	dialerPC, err := dialer.Dial(dialCtx, answerer.Address(), func(pc *webrtc.PeerConnection) {
 		if _, err := pc.CreateDataChannel("test", nil); err != nil {
 			t.Error(err)
 		}
@@ -162,10 +170,12 @@ func TestFailedIncomingConnClosed(t *testing.T) {
 		t.Fatalf("answerer conns = %d, want 1", got)
 	}
 
-	// Stop the dialer's PC. The answerer sees consent checks stop and goes
-	// Disconnected, then Failed. A clean close (close_notify delivered) already
-	// makes pion close the PC itself, so only this path can leak.
-	dialerPC.Close()
+	// Stop only the dialer's ICE transport, so no DTLS close_notify is sent. The
+	// answerer has to detect the loss through ICE consent, which ends in Failed.
+	t.Cleanup(func() { dialerPC.Close() })
+	if err := dialerPC.SCTP().Transport().ICETransport().Stop(); err != nil {
+		t.Fatal(err)
+	}
 
 	select {
 	case <-failed:

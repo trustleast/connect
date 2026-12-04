@@ -2,7 +2,8 @@
 
 Desired end state for a low-cost, fast, region-aware WebRTC signaling relay.
 
-The relay stays opaque: clients GET an SSE stream and POST bytes to a pubkey. Servers do
+The relay stays opaque: clients open an SSE stream with
+`POST /listen` and POST bytes to an address (the hash of a public key, called `pubkey` below). Servers do
 not parse SDP, ICE, JSON envelopes, or client message type. All smart routing is in DNS,
 node hostnames, HRW, and regional presence filters.
 
@@ -145,7 +146,7 @@ Hostnames carry the routing budget:
 | Own node host   | Arrived at intended node   | Normal lookup; deliver only if this node is still the target                           |
 | Other node host | DNS drain/failure fallback | Recompute current target; 307 if target differs, 404 if it points back to the bad host |
 
-GET establishes where a pubkey listens. POST looks for the pubkey. Every POST checks
+`POST /listen` establishes where a pubkey listens. `POST /{pubkey}` looks for it and checks
 the current region filter first:
 
 1. If the key is in this region, proxy internally to the node that holds the connection.
@@ -154,7 +155,7 @@ the current region filter first:
 
 ---
 
-## Flow: SSE GET
+## Flow: SSE Listen
 
 ```mermaid
 sequenceDiagram
@@ -164,13 +165,13 @@ sequenceDiagram
     participant N1 as Entry node
     participant N2 as HRW owner
 
-    C->>R53: GET connect.example.com/{pubkey}
+    C->>R53: POST connect.example.com/listen
     R53-->>C: nearest region domain
-    C->>DNS: GET us-east.connect.example.com/{pubkey}
+    C->>DNS: POST us-east.connect.example.com/listen
     DNS->>N1: round-robin
     N1->>N1: HRW(pubkey) = N2
-    N1-->>C: 307 node-b.us-east.connect.example.com/{pubkey}
-    C->>DNS: GET node-b.us-east.connect.example.com/{pubkey}
+    N1-->>C: 307 node-b.us-east.connect.example.com/listen
+    C->>DNS: POST node-b.us-east.connect.example.com/listen
     DNS->>N2: node target
     N2-->>C: 200 text/event-stream
 ```
@@ -319,14 +320,14 @@ sequenceDiagram
     DNS->>DNS: add node-c.us-east to regional round-robin
     N1->>N1: peer set changed<br/>recompute HRW for local SSE clients
     N1--xC: close SSE for clients now owned by node-c
-    C->>DNS: reconnect GET us-east.connect.example.com/{pubkey}
+    C->>DNS: reconnect POST us-east.connect.example.com/listen
     DNS->>N1: regional round-robin
-    N1-->>C: 307 node-c.us-east.connect.example.com/{pubkey}
-    C->>N3: GET node-c.us-east.connect.example.com/{pubkey}
+    N1-->>C: 307 node-c.us-east.connect.example.com/listen
+    C->>N3: POST node-c.us-east.connect.example.com/listen
     N3-->>C: 200 text/event-stream
 ```
 
-This keeps GET ownership aligned with HRW after scale-out. The disconnect is intentional
+This keeps stream ownership aligned with HRW after scale-out. The disconnect is intentional
 and bounded to keys whose owner changed.
 
 ---
@@ -402,7 +403,7 @@ repair exists.
 | Key, connect/disconnect delta                | ~150-250 bytes per forwarded edge                                  |
 | Node, local delta publish                    | ~150-250 bytes per local connect/disconnect                        |
 | Node, ownership sweep                        | O(local SSE clients) CPU on peer-set change; no extra body traffic |
-| Node, POST redirect                          | One 307 plus repeated opaque POST body; max body 8KB               |
+| Node, POST redirect                          | One 307 plus repeated opaque POST body; max body 32KB              |
 | Region, 100k-key snapshot                    | ~112KB per foreign region; ~11KB/s at 10s or ~1.9KB/s at 60s       |
 | Region, 1M-key snapshot                      | ~1.1MB per foreign region; ~110KB/s at 10s or ~19KB/s at 60s       |
 | Region, false-positive POST                  | One extra client-followed 307 and repeated POST body               |

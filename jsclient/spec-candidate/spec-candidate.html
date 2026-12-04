@@ -6,7 +6,7 @@
   const logEl = document.getElementById("log");
   const params = new URLSearchParams(location.search);
   const serverUrl = required("server");
-  const targetPubkey = required("target");
+  const targetAddress = required("target");
   const reportUrl = required("report");
   const dialTimeoutMs = Number(params.get("dialTimeoutMs") || "10000");
   const clientModule = params.get("client") || "/dist/index.js";
@@ -33,17 +33,9 @@
       },
     });
 
-    log(`candidate pubkey=${client.pubkey}`);
-    const targetKey = await crypto.subtle.importKey(
-      "raw",
-      base64UrlDecode(targetPubkey),
-      "Ed25519",
-      true,
-      ["verify"],
-    );
-
+    log(`candidate address=${client.address}`);
     log("dialing tester");
-    pc = await client.dial(targetKey, (pc) => {
+    pc = await client.dial(targetAddress, (pc) => {
       log("installing outbound data channel listener before offer");
       pc.createDataChannel("test");
       pc.ondatachannel = ({ channel }) => {
@@ -80,15 +72,6 @@
     const value = params.get(name);
     if (!value) throw new Error(`missing query param: ${name}`);
     return value;
-  }
-
-  function base64UrlDecode(s) {
-    const pad = "=".repeat((4 - (s.length % 4)) % 4);
-    const b64 = (s + pad).replace(/-/g, "+").replace(/_/g, "/");
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
   }
 
   function deferred() {

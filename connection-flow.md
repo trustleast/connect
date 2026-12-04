@@ -4,70 +4,99 @@ sequenceDiagram
     participant S as Server (relay)
     participant A as Answerer
 
-    note over D: generate Ed25519 keypair<br/>pubkey = base64url(raw_pub_bytes)
-
-    note over A: generate Ed25519 keypair<br/>pubkey = base64url(raw_pub_bytes)
+    note over D,A: each client has an ML-DSA-87 keypair<br/>address = base64url( SHA-256(public key) )
 
     %% ── SSE subscription ──────────────────────────────────────────────
-    D->>S: GET /{dialer_pubkey}<br/>?sig=base64url( sign(privkey, "connect.sse.v1\0" ‖ ts[8]) ‖ ts[8] )
+    D->>S: POST /listen<br/>body: public_key ‖ sign(ts[8] ‖ server hostname) ‖ ts[8]
     S-->>D: 200 text/event-stream (open)
-    S-->>D: data: dialer_token  (node routing token: enables immediate routing before gossip propagates + breaks filter false-positive ties)
+    S-->>D: data: dialer_token (node routing token)
 
-    A->>S: GET /{answerer_pubkey}<br/>?sig=base64url( sign(privkey, "connect.sse.v1\0" ‖ ts[8]) ‖ ts[8] )
+    A->>S: POST /listen
     S-->>A: 200 text/event-stream (open)
-    S-->>A: data: answerer_token  (node routing token: enables immediate routing before gossip propagates + breaks filter false-positive ties)
+    S-->>A: data: answerer_token (node routing token)
 
     %% ── Dial ──────────────────────────────────────────────────────────
-    note over D: pc = new RTCPeerConnection()<br/>challenge = crypto.random(32 bytes)<br/>ts = unix seconds as uint64 big-endian (8 bytes)<br/>pc.createOffer → setLocalDescription<br/>(offer SDP contains dialer's DTLS fingerprint)
+    note over D: challenge = random(32 bytes)<br/>createOffer → setLocalDescription<br/>(offer SDP contains dialer's DTLS fingerprint)
 
-    D->>S: POST /{answerer_pubkey}<br/>body: base64url(JSON{<br/>  from:      dialer_pubkey,<br/>  data:      offer_sdp,<br/>  challenge: base64url(challenge[32]),<br/>  ts:        base64url(ts[8]),<br/>  sig:       base64url(sign(privkey,<br/>    "connect.offer.v1\0" ‖ challenge ‖ ts[8] ‖ answerer_pubkey[32] ‖ offer_sdp)),<br/>  token:     dialer_token  (empty string in single-node deployments)<br/>})
-    S-->>A: data: base64url(JSON{from, data, challenge, ts, sig, token?})
+    D->>S: POST /{answerer address}<br/>signed {type: "offer", from, to, challenge, data: offer SDP,<br/>ts, key: dialer public key, token}
+    S-->>A: data: (same bytes)
 
     %% ── Answer ────────────────────────────────────────────────────────
-    note over A: 1. verify ts within ±30s window<br/>2. verify sig: "connect.offer.v1\0" ‖ challenge ‖ ts ‖ own_pubkey ‖ offer_sdp<br/>3. AcceptConnection(dialer_pubkey)? → false: drop silently<br/>4. pc = new RTCPeerConnection()<br/>5. pc.setRemoteDescription(offer)<br/>6. pc.createAnswer → setLocalDescription<br/>   (answer SDP contains answerer's DTLS fingerprint)<br/>7. ts_answer = unix seconds (8 bytes)<br/>8. onIncoming(pc, dialer_pubkey) — app wires handlers<br/>9. send answer
+    note over A: 1. to is our own address<br/>2. ts within ±30s<br/>3. SHA-256(key) = from<br/>4. verify signature, pin key for this session<br/>5. AcceptConnection(from)? → false: drop silently<br/>6. onIncoming(pc, from) and setRemoteDescription(offer)<br/>7. createAnswer → setLocalDescription
 
-    A->>S: POST /{dialer_pubkey}<br/>?t=dialer_token  (if present in offer)<br/>body: base64url(JSON{<br/>  from:      answerer_pubkey,<br/>  data:      answer_sdp,<br/>  challenge: base64url(challenge[32]),<br/>  ts:        base64url(ts_answer[8]),<br/>  sig:       base64url(sign(privkey,<br/>    "connect.answer.v1\0" ‖ challenge ‖ ts_answer[8] ‖ offer_sdp ‖ "\x00" ‖ answer_sdp))<br/>})
-    S-->>D: data: base64url(JSON{from, data, challenge, ts, sig})
+    A->>S: POST /{dialer address}?t=dialer_token<br/>signed {type: "answer", from, to, challenge, data: answer SDP,<br/>ts, key: answerer public key, offerHash}
+    S-->>D: data: (same bytes)
 
-    note over D: 1. verify challenge matches sent challenge<br/>2. verify ts_answer within ±30s window<br/>3. verify sig: "connect.answer.v1\0" ‖ challenge ‖ ts_answer ‖ pc.localDescription.sdp ‖ "\x00" ‖ answer_sdp<br/>4. failure → pc.close()<br/>5. pc.setRemoteDescription(answer)
+    note over D: 1. from is the dialed address, challenge is ours<br/>2. offerHash matches the offer we sent<br/>3. ts within ±30s<br/>4. SHA-256(key) = from<br/>5. verify signature, pin key for this session<br/>6. failure → pc.close()<br/>7. setRemoteDescription(answer)
 
     %% ── ICE trickle ───────────────────────────────────────────────────
     loop ICE candidates (both directions, simultaneously)
-        D->>S: POST /{answerer_pubkey}<br/>body: base64url(JSON{<br/>  from:      dialer_pubkey,<br/>  data:      JSON(candidate),<br/>  challenge: base64url(challenge[32]),<br/>  sig:       base64url(sign(privkey,<br/>    "connect.ice.v1\0" ‖ challenge ‖ JSON(candidate)))<br/>})
-        S-->>A: data: base64url(JSON{from, data, challenge, sig})
-        note over A: verify sig: "connect.ice.v1\0" ‖ challenge ‖ data<br/>failure → pc.close()
-        note over A: → pc.addIceCandidate
-
-        A->>S: POST /{dialer_pubkey}<br/>?t=dialer_token  (if present in offer)<br/>body: base64url(JSON{<br/>  from:      answerer_pubkey,<br/>  data:      JSON(candidate),<br/>  challenge: base64url(challenge[32]),<br/>  sig:       base64url(sign(privkey,<br/>    "connect.ice.v1\0" ‖ challenge ‖ JSON(candidate)))<br/>})
-        S-->>D: data: base64url(JSON{from, data, challenge, sig})
-        note over D: verify sig: "connect.ice.v1\0" ‖ challenge ‖ data<br/>failure → pc.close()
-        note over D: → pc.addIceCandidate
+        D->>S: POST /{answerer address}<br/>signed {type: "candidate", from, to, challenge, data: [candidates]}
+        S-->>A: data: (same bytes)
+        A->>S: POST /{dialer address}?t=dialer_token<br/>signed {type: "candidate", from, to, challenge, data: [candidates]}
+        S-->>D: data: (same bytes)
+        note over D,A: verify with the pinned key<br/>failure → pc.close()<br/>→ addIceCandidate
     end
 
     %% ── DTLS ──────────────────────────────────────────────────────────
-    note over D,A: DTLS handshake (direct P2P, not via server)<br/>fingerprints are committed in signed SDPs — chain is complete<br/>(see note 3)
-
-    note over D,A: connection open<br/>library closes pc on any subsequent auth failure
+    note over D,A: DTLS 1.3 handshake with X25519MLKEM768 (direct P2P, not via server)<br/>fingerprints are committed in signed SDPs (see note 3)
 ```
+
+## Wire format
+
+Every relayed message is:
+
+```
+base64url(signature) "." JSON
+```
+
+The signature is ML-DSA-87 over the exact UTF-8 bytes of the JSON. Receivers verify the bytes as received and never re-serialize. The JSON must be compact: it cannot contain a raw `\n` or `\r`, which would break SSE framing.
+
+| Field | Offer | Answer | Candidate | Value |
+|---|---|---|---|---|
+| `type` | yes | yes | yes | `"offer"`, `"answer"` or `"candidate"` |
+| `from`, `to` | yes | yes | yes | sender and recipient address |
+| `challenge` | yes | yes | yes | base64url of 32 random bytes, chosen by the dialer |
+| `data` | SDP string | SDP string | array of `RTCIceCandidateInit` | |
+| `ts` | yes | yes | no | unix seconds (number) |
+| `key` | yes | yes | no | base64url sender public key |
+| `offerHash` | no | yes | no | base64url SHA-256 of the offer's JSON bytes |
+| `token` | optional | no | no | sender's node routing token |
+
+Receivers ignore fields and `type` values they do not know. This leaves room for encrypted signaling and ICE restart.
 
 ## Notes
 
-1. **Domain separation** — every signing context uses a distinct NUL-terminated tag prefix so signatures from one context cannot be replayed in another:
-   - `"connect.sse.v1\0"` — SSE subscription auth
-   - `"connect.offer.v1\0"` — offer SDP relay messages
-   - `"connect.answer.v1\0"` — answer SDP relay messages
-   - `"connect.ice.v1\0"` — ICE candidate relay messages
+1. **Domain separation** — each use of a key has its own ML-DSA context string (FIPS 204), so a signature from one context cannot be replayed in another:
+   - `connect.sse.v2` — SSE subscription auth
+   - `connect.offer.v2`, `connect.answer.v2`, `connect.ice.v2` — relayed messages, selected by `type`
 
-2. **Session binding via challenge** — the dialer generates a random 32-byte challenge included in the offer. Every subsequent message in the session — the answer and all ICE candidates — must include this challenge in its signed payload. This binds all messages to a single specific negotiation. A valid signed message from a prior session cannot be replayed because its challenge will not match the current session's challenge.
+2. **Session binding via challenge** — every message in a session carries the dialer's random challenge under its signature. A signed message from an earlier session cannot be replayed into a new one.
 
-3. **DTLS fingerprint binding without a post-connection handshake** — the offer SDP contains the dialer's DTLS fingerprint (`a=fingerprint:sha-256 ...`) and is signed by the dialer's ed25519 key. The answerer verifies this signature before applying the SDP, establishing that the fingerprint is authentic. The answer SDP contains the answerer's fingerprint, and the answerer's signature covers the full offer SDP alongside the answer SDP — making the answerer's signature a complete statement: "I received this specific offer and answered it with this SDP." The dialer verifies the answer signature using `pc.localDescription.sdp` (the offer it sent), confirming the answerer saw the correct offer (and thus the dialer's certificate within it). When DTLS negotiates and verifies the certificates match the fingerprints in the signed SDPs, the full chain holds: both parties' DTLS sessions are cryptographically bound to their ed25519 identities through the signed SDP exchange. No post-connection handshake is needed. A NUL byte separates `offer_sdp` and `answer_sdp` in the signing payload to keep concatenation unambiguous across two variable-length strings.
+3. **DTLS fingerprint binding** — each SDP contains its sender's DTLS certificate fingerprint and is signed by that sender. The answer also covers the hash of the entire offer, so it states "I received this exact offer and answered it with this SDP". The DTLS session is therefore bound to both identities without a post-connection handshake.
 
-4. **Recipient binding in the offer** — the offer signing payload includes `answerer_pubkey[32]` (the raw 32-byte public key of the intended recipient). The answerer verifies that their own pubkey appears in the signed payload, confirming they were the intended recipient. This prevents a malicious relay from forwarding a valid offer to an unintended recipient.
+4. **Addresses and keys** — an address is the hash of a public key, so allowlists and URLs stay short. Offers and answers carry the full key. The receiver checks it against the address, then pins it for that session only. There is no key cache.
 
-5. **Timestamp freshness** — both offers and answers carry `ts`, an 8-byte big-endian uint64 unix timestamp. The receiver rejects messages with `ts` outside a ±30s window. Offers require freshness to prevent delayed replay of a valid dial. Answers require freshness to maintain symmetric freshness guarantees across the exchange. ICE candidates do not carry `ts` — freshness is guaranteed by the session challenge, which is unique per dial.
+5. **Recipient binding** — `to` is signed. A relay cannot forward a message to someone else or reflect it to its sender.
 
-6. **Authorization callback** — after signature and timestamp verification, the answerer calls `AcceptConnection(dialer_pubkey)` before creating a PeerConnection or sending an answer. This gives the application control over who can initiate connections. Returning false drops the offer silently (no error response to the dialer) to avoid leaking information about whether the key is active.
+6. **Timestamp freshness** — offers and answers outside ±30s are rejected. Candidates carry no `ts`, because the challenge already ties them to one session.
 
-7. **Auth failure closes the PC** — any verification failure (invalid signature, wrong or missing challenge, stale timestamp, unacceptable pubkey) causes the library to call `pc.close()` immediately and discard the message. The application may observe the connection close if auth fails on a message received after `onIncoming` fires. `onIncoming` means "a valid authenticated offer arrived and an answer was sent" — not "a working P2P connection exists." The connection is established only after DTLS completes.
+7. **SSE subscription auth** — the signature covers the server's hostname, so a malicious relay cannot replay a client's subscription to another relay and take over its stream. The server compares it with its own configured hostname, not the request's `Host` header. The timestamp window is ±30s.
 
-8. **Node routing token** — in multi-node deployments, each SSE stream opens with a plain `data:` line carrying a routing token: `base64url(sha256(pubkey || node_proxy_url)[:8])`. The token is not signed and carries no identity claim — it is purely a routing hint. Including it in the offer's `token` field lets the answerer append it as `?t=<token>` on POST requests back to the dialer. This solves two problems: (1) gossip filters propagate every 5 seconds, so an answerer that tries to POST immediately after receiving an offer would miss the dialer's key in peer filters — the token lets the server route directly to the dialer's home node without waiting; (2) when multiple peers' probabilistic filters all report a false positive for a key, the token deterministically identifies the correct peer. The token is not part of any signed payload and a stale token (dialer reconnected to a different node) causes at most one failed proxy attempt before falling back to the gossip filter scan.
+8. **Authorization callback** — `AcceptConnection(from)` runs after verification and before a PeerConnection exists. Returning false sends no response, so the dialer cannot learn whether the address is active.
+
+9. **Auth failure closes the PC** — a message that belongs to a session but fails verification closes that session's PeerConnection. Messages that do not apply are ignored: an offer for an existing session, a second answer, or a candidate that arrives before the answer. `onIncoming` means "a valid authenticated offer arrived", not "a working P2P connection exists".
+
+10. **Node routing token** — the first `data:` line of each SSE stream is `base64url(sha256(address || node_proxy_url)[:8])`, or empty in single-node deployments. The answerer appends it as `?t=<token>` on replies. It routes to the dialer's node before gossip has propagated, and it breaks ties when several peers' filters claim the address. It is only a routing hint. A stale one costs at most one failed proxy attempt.
+
+## Post-quantum status
+
+| Layer | Protection |
+|---|---|
+| Identity and signaling signatures | ML-DSA-87 |
+| DTLS key exchange | X25519MLKEM768, so recorded traffic stays protected |
+| DTLS certificate | **Classical.** A fresh P-256 key per connection by default |
+
+The certificate is the remaining gap. An active attacker on the network path who can break a fresh P-256 key during the handshake could intercept that connection. Browsers do not support ML-DSA DTLS certificates yet. Callers can supply their own through the standard `certificates` field of the WebRTC configuration.
+
+The Go client requires DTLS 1.3 with X25519MLKEM768. The browser client closes connections that are not DTLS 1.3, but browsers do not expose the key exchange group, so a browser-to-browser connection relies on the browsers' own preference for X25519MLKEM768.

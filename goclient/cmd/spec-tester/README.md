@@ -5,7 +5,7 @@ known Go client, runs a candidate program, and passes the candidate two
 positional arguments:
 
 ```text
-serverURL testerPubkey
+serverURL testerAddress
 ```
 
 The candidate dials the tester first. After that succeeds, the tester dials the
