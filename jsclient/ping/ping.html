@@ -6,7 +6,7 @@
   const logEl = document.getElementById("log");
   const params = new URLSearchParams(location.search);
   const serverUrl = required("server");
-  const remotePubkey = params.get("remote") || "";
+  const remoteAddress = params.get("remote") || "";
   const reportUrl = params.get("report") || "";
   const dialTimeoutMs = Number(params.get("dialTimeoutMs") || "30000");
   const clientModule = params.get("client") || "/dist/index.js";
@@ -36,24 +36,16 @@
       },
     });
 
-    log(`pubkey=${client.pubkey}`);
-    await report("pubkey", client.pubkey);
+    log(`address=${client.address}`);
+    await report("address", client.address);
 
-    if (remotePubkey) {
-      const targetKey = await crypto.subtle.importKey(
-        "raw",
-        base64UrlDecode(remotePubkey),
-        "Ed25519",
-        true,
-        ["verify"],
-      );
-
-      log(`dialing ${remotePubkey}`);
+    if (remoteAddress) {
+      log(`dialing ${remoteAddress}`);
       const pingDone = deferred();
 
       pc = await timeout(
         client.dial(
-          targetKey,
+          remoteAddress,
           (pc) => {
             const dc = pc.createDataChannel("ping");
             dc.onopen = () => {
@@ -78,29 +70,20 @@
       log("ping/pong complete, connection succeeded");
       await report("ok", "ping succeeded");
     } else {
-      log("listening — share the pubkey above to ping this client");
-      await report("listening", client.pubkey);
+      log("listening — share the address above to ping this client");
+      await report("listening", client.address);
     }
   } catch (err) {
     await report("fail", err?.stack || String(err));
     throw err;
   } finally {
-    if (remotePubkey) pc?.close();
+    if (remoteAddress) pc?.close();
   }
 
   function required(name) {
     const value = params.get(name);
     if (!value) throw new Error(`missing query param: ${name}`);
     return value;
-  }
-
-  function base64UrlDecode(s) {
-    const pad = "=".repeat((4 - (s.length % 4)) % 4);
-    const b64 = (s + pad).replace(/-/g, "+").replace(/_/g, "/");
-    const bin = atob(b64);
-    const out = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out;
   }
 
   function deferred() {

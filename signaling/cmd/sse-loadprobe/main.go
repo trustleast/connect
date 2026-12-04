@@ -4,7 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,10 +23,10 @@ import (
 	"time"
 )
 
-var sseAuthDomain = []byte("connect.sse.v1\x00")
+const sseAuthContext = "connect.sse.v2"
 
 type connHold struct {
-	pubkey     string
+	address    string
 	body       io.ReadCloser
 	deliveries chan string
 	postMu     *sync.Mutex
@@ -432,19 +434,26 @@ type openResult struct {
 }
 
 func openSSE(ctx context.Context, client *http.Client, targetURL string) (connHold, error) {
-	pub, priv, err := ed25519.GenerateKey(nil)
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	if err != nil {
 		return connHold{}, err
 	}
-	pubStr := base64.RawURLEncoding.EncodeToString(pub)
+	u, err := url.Parse(targetURL)
+	if err != nil {
+		return connHold{}, err
+	}
+	pub := priv.PublicKey().Bytes()
+	sum := sha256.Sum256(pub)
+	address := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	tsBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(tsBytes, uint64(time.Now().Unix()))
-	sig := ed25519.Sign(priv, append([]byte(sseAuthDomain), tsBytes...))
-	combined := append(sig, tsBytes...)
-	sigParam := url.QueryEscape(base64.RawURLEncoding.EncodeToString(combined))
+	// Listen auth: public key ‖ signature(ts ‖ hostname) ‖ ts.
+	ts := binary.BigEndian.AppendUint64(nil, uint64(time.Now().Unix()))
+	sig, err := priv.Sign(nil, slices.Concat(ts, []byte(u.Hostname())), &mldsa.Options{Context: sseAuthContext})
+	if err != nil {
+		return connHold{}, err
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL+"/"+pubStr+"?sig="+sigParam, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL+"/listen", bytes.NewReader(slices.Concat(pub, sig, ts)))
 	if err != nil {
 		return connHold{}, err
 	}
@@ -457,7 +466,7 @@ func openSSE(ctx context.Context, client *http.Client, targetURL string) (connHo
 		resp.Body.Close()
 		return connHold{}, fmt.Errorf("SSE status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
 	}
-	return connHold{pubkey: pubStr, body: resp.Body, deliveries: make(chan string, 1024), postMu: &sync.Mutex{}}, nil
+	return connHold{address: address, body: resp.Body, deliveries: make(chan string, 1024), postMu: &sync.Mutex{}}, nil
 }
 
 func readSSE(c connHold) error {
@@ -489,7 +498,7 @@ func postOnceAndWait(client *http.Client, targetURL string, conn connHold, body 
 	defer conn.postMu.Unlock()
 
 	expected := string(body)
-	req, err := http.NewRequest(http.MethodPost, targetURL+"/"+conn.pubkey, bytes.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, targetURL+"/"+conn.address, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}

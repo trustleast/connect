@@ -2,16 +2,16 @@
 //
 // Usage:
 //
-//	# Listen mode — print your pubkey and wait for a ping:
+//	# Listen mode — print your address and wait for a ping:
 //	go run ./cmd/ping
 //
 //	# Dial mode — send a ping to the remote key and exit on pong:
-//	go run ./cmd/ping -remote <pubkey>
+//	go run ./cmd/ping -remote <address>
 //
 // Flags:
 //
 //	-server   relay server URL (default: https://connect.peerwave.ai)
-//	-remote   remote pubkey to dial (omit to run in listen mode)
+//	-remote   remote address to dial (omit to run in listen mode)
 //	-timeout  total timeout (default 60s)
 //	-ice      comma-separated STUN/TURN URLs (default: stun:stun.l.google.com:19302)
 //	-mdns     enable mDNS candidate gathering (default false)
@@ -19,18 +19,18 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"flag"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
-	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v5"
 	connect "github.com/trustleast/connect/goclient"
 )
 
 func main() {
-	remote := flag.String("remote", "", "remote pubkey to dial (listen mode if empty)")
+	remote := flag.String("remote", "", "remote address to dial (listen mode if empty)")
 	timeout := flag.Duration("timeout", 60*time.Second, "total timeout")
 	flag.Parse()
 
@@ -45,12 +45,12 @@ func main() {
 			}
 			fmt.Printf("[signal %s] %s\n", dir, decodePayload(e.Payload))
 		}),
-		connect.WithAcceptConnection(func(remotePubkey string) bool {
-			fmt.Printf("[accept] inbound from %s\n", remotePubkey)
+		connect.WithAcceptConnection(func(remoteAddress string) bool {
+			fmt.Printf("[accept] inbound from %s\n", remoteAddress)
 			return *remote == ""
 		}),
-		connect.WithOnIncoming(func(pc *webrtc.PeerConnection, remotePubkey string) {
-			fmt.Printf("[incoming] offer verified from %s\n", remotePubkey)
+		connect.WithOnIncoming(func(pc *webrtc.PeerConnection, remoteAddress string) {
+			fmt.Printf("[incoming] offer verified from %s\n", remoteAddress)
 
 			pc.OnConnectionStateChange(func(pcs webrtc.PeerConnectionState) {
 				fmt.Println("Connection state:", pcs)
@@ -76,7 +76,7 @@ func main() {
 	}
 	defer c.Close()
 
-	fmt.Println(c.Pubkey())
+	fmt.Println(c.Address())
 
 	if *remote != "" {
 		go c.Listen(ctx)
@@ -135,11 +135,8 @@ func dial(ctx context.Context, c *connect.Client, remote string) error {
 	return nil
 }
 
-// decodePayload base64url-decodes the wire payload, returning the raw JSON bytes.
+// decodePayload returns the JSON part of a wire payload, without its signature.
 func decodePayload(payload string) string {
-	raw, err := base64.RawURLEncoding.DecodeString(payload)
-	if err != nil {
-		return payload
-	}
-	return string(raw)
+	_, body, _ := strings.Cut(payload, ".")
+	return body
 }

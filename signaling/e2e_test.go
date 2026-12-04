@@ -2,8 +2,6 @@ package connect
 
 import (
 	"bufio"
-	"crypto/ed25519"
-	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,11 +12,8 @@ func TestEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(newServer(t.Context(), nil))
 	defer srv.Close()
 
-	receiverPub, receiverPriv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	receiverStr := base64.RawURLEncoding.EncodeToString(receiverPub)
+	receiverPriv := newTestKey(t)
+	receiverStr := keyAddress(receiverPriv)
 
 	// Receiver opens SSE stream.
 	sse := connectSSE(t, srv.URL, receiverPriv)
