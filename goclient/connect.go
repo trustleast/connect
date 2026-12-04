@@ -34,7 +34,6 @@ import (
 const (
 	_ReconnectBaseMS  = 1_000
 	_ReconnectMaxMS   = 30_000
-	_ConnCleanupSecs  = 5
 	_DefaultServerURL = "https://connect.peerwave.ai"
 
 	SignalInboundSSE   SignalDirection = "inbound-sse"
@@ -50,6 +49,10 @@ var defaultConfiguration = webrtc.Configuration{
 		{URLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
 	},
 }
+
+// connCleanupInterval is how often Listen sweeps conns for PeerConnections in
+// the Failed or Closed state. A var so tests can shorten it.
+var connCleanupInterval = 5 * time.Second
 
 // iceRetryDelays are the waits before each ICE candidate POST retry. A lost
 // candidate can be the only pair that would have connected, and a POST can
@@ -71,6 +74,8 @@ type options struct {
 	// OnIncoming is called when an incoming offer has been verified and accepted,
 	// before the answer is sent. Wire OnDataChannel and media track handlers here.
 	// The PC may still be closed if a subsequent ICE candidate fails auth.
+	// While Listen runs, the library also closes the PC once it reaches the
+	// Failed state, which releases its ICE, DTLS and SCTP resources.
 	OnIncoming func(pc *webrtc.PeerConnection, remotePubkey string)
 	// OnSignal observes every raw signaling payload sent or received by this
 	// client. It is informational only; callbacks cannot mutate or drop messages.
@@ -665,7 +670,7 @@ func (c *Client) Listen(ctx context.Context) error {
 	backoff := time.Duration(_ReconnectBaseMS) * time.Millisecond
 
 	go func() {
-		ticker := time.NewTicker(_ConnCleanupSecs * time.Second)
+		ticker := time.NewTicker(connCleanupInterval)
 		defer ticker.Stop()
 		for {
 			select {
@@ -676,8 +681,11 @@ func (c *Client) Listen(ctx context.Context) error {
 					state := v.(*connState)
 					switch state.pc.ConnectionState() {
 					case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
-						sendAuth(state.authDone, fmt.Errorf("peer connection closed before authentication"))
-						c.conns.Delete(k)
+						// A Failed PC still holds its ICE agent, DTLS/SCTP
+						// goroutines and sockets until Close is called. After the
+						// delete nothing in the library references it, so close it
+						// here. Close on an already-closed PC is a no-op.
+						c.closeConnWithError(k.(connKey), state, fmt.Errorf("peer connection closed before authentication"))
 					}
 					return true
 				})
