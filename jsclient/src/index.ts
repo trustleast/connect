@@ -30,6 +30,16 @@ const CONN_CLEANUP_MS = 5_000;
 // only pair that would have connected, and a POST can fail transiently (for
 // example a 404 while the peer's listener is still propagating across nodes).
 const ICE_RETRY_DELAYS_MS = [250, 1_000];
+// How long a candidate trickled after release waits for others to share its
+// message. Each message costs a 4.6 KB signature and a relay round trip, so a
+// short wait usually saves both.
+const ICE_BATCH_WINDOW_MS = 50;
+// Caps the JSON size of the candidates in one message. The relay rejects
+// bodies over 32 KiB, and the base64 signature (6170 bytes) and the rest of
+// the envelope (about 250 bytes) take part of that.
+const ICE_BATCH_MAX_BYTES = 24 << 10;
+
+const enc = new TextEncoder();
 // The server writes an SSE keepalive every 20s. A stream silent for longer
 // than this is dead, typically a socket that went half-open while the page
 // was frozen in the background, and must be replaced before dialing over it.
@@ -351,34 +361,60 @@ export class ConnectClient {
     return new DialError("signaling-failed", "signaling failed", err);
   }
 
+  // Buffers ICE candidates until the returned release function is called.
+  // Every candidate message carries a full ML-DSA-87 signature, so candidates
+  // are batched: everything gathered before release goes out together, and
+  // candidates trickled after release wait up to ICE_BATCH_WINDOW_MS for
+  // others to share their message. A batch is closed early when it would pass
+  // ICE_BATCH_MAX_BYTES, so no message exceeds the relay's body limit.
   private wireIce(
     pc: RTCPeerConnection,
     remoteAddress: string,
     challenge: string,
     nodeToken?: string,
   ): () => void {
-    const pending: RTCIceCandidate[] = [];
     let released = false;
-    const send = (candidates: RTCIceCandidate[]) =>
-      void this.postCandidates(
-        pc,
-        remoteAddress,
-        candidates,
-        challenge,
-        nodeToken,
-      );
+    let full: RTCIceCandidateInit[][] = []; // closed batches
+    let batch: RTCIceCandidateInit[] = []; // open batch
+    let batchBytes = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined; // after release
+
+    const flush = () => {
+      clearTimeout(timer);
+      timer = undefined;
+      if (batch.length > 0) full.push(batch);
+      for (const b of full) {
+        void this.postCandidates(pc, remoteAddress, b, challenge, nodeToken);
+      }
+      full = [];
+      batch = [];
+      batchBytes = 0;
+    };
 
     pc.onicecandidate = ({ candidate }) => {
-      if (!candidate) return;
-      if (released) send([candidate]);
-      else pending.push(candidate);
+      if (!candidate) {
+        // Gathering is complete, so nothing else can join the open batch.
+        if (released) flush();
+        return;
+      }
+      const init = candidate.toJSON();
+      const size = enc.encode(JSON.stringify(init)).length + 1; // + comma
+      if (batch.length > 0 && batchBytes + size > ICE_BATCH_MAX_BYTES) {
+        full.push(batch);
+        batch = [];
+        batchBytes = 0;
+      }
+      batch.push(init);
+      batchBytes += size;
+      if (!released) return;
+      if (full.length > 0) flush();
+      else timer ??= setTimeout(flush, ICE_BATCH_WINDOW_MS);
     };
 
     return () => {
       if (released) return;
       released = true;
-      // Everything gathered so far goes out under one signature.
-      if (pending.length > 0) send(pending);
+      flush();
     };
   }
 
@@ -404,7 +440,7 @@ export class ConnectClient {
   private async postCandidates(
     pc: RTCPeerConnection,
     remoteAddress: string,
-    candidates: RTCIceCandidate[],
+    candidates: RTCIceCandidateInit[],
     challenge: string,
     nodeToken?: string,
   ): Promise<void> {

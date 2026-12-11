@@ -93,6 +93,28 @@ func TestSignatureContexts(t *testing.T) {
 	}
 }
 
+// TestCandidateBatchFitsRelay checks that a full candidate batch fits within
+// the relay's 32 KiB body limit, with token and long candidate lines.
+func TestCandidateBatchFitsRelay(t *testing.T) {
+	c := newTestClient(t, "http://relay.invalid", nil)
+	mid, idx, ufrag := "0", uint16(0), "abcd"
+	line := "candidate:1234567890 1 udp 2130706431 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff 65535 typ srflx raddr 2001:db8:ffff:ffff:ffff:ffff:ffff:fffe rport 65535 generation 0 ufrag abcd network-id 9 network-cost 50"
+	var batch []webrtc.ICECandidateInit
+	size := 0
+	for {
+		cand := webrtc.ICECandidateInit{Candidate: line, SDPMid: &mid, SDPMLineIndex: &idx, UsernameFragment: &ufrag}
+		if size+candidateSize(cand) > iceBatchMaxBytes {
+			break
+		}
+		batch = append(batch, cand)
+		size += candidateSize(cand)
+	}
+	wire := sealAs(t, c, c.address, wireMessage{Type: typeCandidate}, batch, nil)
+	if len(wire) > 32<<10 {
+		t.Fatalf("batch of %d candidates is %d bytes, over the relay limit", len(batch), len(wire))
+	}
+}
+
 // TestSessionVerification checks messages sent to an existing session: bad ones
 // close it, and ones that do not apply are ignored.
 func TestSessionVerification(t *testing.T) {

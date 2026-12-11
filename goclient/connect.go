@@ -65,6 +65,17 @@ var connCleanupInterval = 5 * time.Second
 // propagating across nodes).
 var iceRetryDelays = []time.Duration{250 * time.Millisecond, time.Second}
 
+// iceBatchWindow is how long a candidate trickled after release waits for
+// others to share its message. Each message costs a 4.6 KB signature and a
+// relay round trip, so a short wait usually saves both. A var so tests can
+// change it.
+var iceBatchWindow = 50 * time.Millisecond
+
+// iceBatchMaxBytes caps the JSON size of the candidates in one message. The
+// relay rejects bodies over 32 KiB, and the base64 signature (6170 bytes) and
+// the rest of the envelope (about 250 bytes) take part of that.
+const iceBatchMaxBytes = 24 << 10
+
 // options configures a Client.
 type options struct {
 	ServerURL     string
@@ -418,19 +429,30 @@ func (c *Client) closeConnWithError(key connKey, state *connState, err error) {
 // releaseICE is called. Call releaseICE after the local description is set
 // and the offer/answer is sent to the remote peer. dialerToken is included
 // as ?t=<token> on outgoing ICE POST requests to route to the remote node.
+//
+// Every candidate message carries a full ML-DSA-87 signature, so candidates
+// are batched: everything gathered before release goes out together, and
+// candidates trickled after release wait up to iceBatchWindow for others to
+// share their message. A batch is closed early when it would pass
+// iceBatchMaxBytes, so no message exceeds the relay's body limit.
 func (c *Client) makePC(ctx context.Context, remoteAddress, challenge, dialerToken string) (*webrtc.PeerConnection, func(), error) {
 	pc, err := c.api.NewPeerConnection(c.opts.Configuration)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating peer connection: %w", err)
 	}
 
-	var mu sync.Mutex
-	released := false
-	var pending []webrtc.ICECandidateInit
+	var (
+		mu         sync.Mutex
+		released   bool
+		full       [][]webrtc.ICECandidateInit // closed batches
+		batch      []webrtc.ICECandidateInit   // open batch
+		batchBytes int
+		timer      *time.Timer // pending flush of the open batch, after release
+	)
 
 	// send posts candidates together under one signature. It runs in its own goroutine so retry waits never block the SSE read
 	// loop or pion's candidate callback. Candidate order does not matter.
-	send := func(candidates ...webrtc.ICECandidateInit) {
+	send := func(candidates []webrtc.ICECandidateInit) {
 		go func() {
 			for attempt := 0; ; attempt++ {
 				err := c.postCandidates(ctx, remoteAddress, candidates, challenge, dialerToken)
@@ -449,34 +471,66 @@ func (c *Client) makePC(ctx context.Context, remoteAddress, challenge, dialerTok
 		}()
 	}
 
+	// flush sends every batch. mu must be held.
+	flush := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		for _, b := range full {
+			send(b)
+		}
+		if len(batch) > 0 {
+			send(batch)
+		}
+		full, batch, batchBytes = nil, nil, 0
+	}
+
 	pc.OnICECandidate(func(candidate *webrtc.ICECandidate) {
-		if candidate == nil {
-			return
-		}
 		mu.Lock()
-		if !released {
-			pending = append(pending, candidate.ToJSON())
-			mu.Unlock()
+		defer mu.Unlock()
+		if candidate == nil {
+			// Gathering is complete, so nothing else can join the open batch.
+			if released {
+				flush()
+			}
 			return
 		}
-		mu.Unlock()
-		send(candidate.ToJSON())
+		init := candidate.ToJSON()
+		size := candidateSize(init)
+		if len(batch) > 0 && batchBytes+size > iceBatchMaxBytes {
+			full = append(full, batch)
+			batch, batchBytes = nil, 0
+		}
+		batch = append(batch, init)
+		batchBytes += size
+		switch {
+		case !released:
+		case len(full) > 0:
+			flush()
+		case timer == nil:
+			timer = time.AfterFunc(iceBatchWindow, func() {
+				mu.Lock()
+				defer mu.Unlock()
+				flush()
+			})
+		}
 	})
 
 	return pc, func() {
 		mu.Lock()
-		if released {
-			mu.Unlock()
-			return
-		}
-		released = true
-		flushed := pending
-		pending = nil
-		mu.Unlock()
-		if len(flushed) > 0 {
-			send(flushed...)
+		defer mu.Unlock()
+		if !released {
+			released = true
+			flush()
 		}
 	}, nil
+}
+
+// candidateSize is the number of bytes a candidate adds to a message's data array.
+func candidateSize(candidate webrtc.ICECandidateInit) int {
+	b, _ := json.Marshal(candidate)
+	return len(b) + 1 // separating comma
 }
 
 // seal fills in the sender fields of msg and signs it.
