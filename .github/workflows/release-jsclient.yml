@@ -182,7 +182,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.27"
           cache-dependency-path: goclient/go.sum
 
       - name: Build and test

@@ -3,7 +3,8 @@ package connect
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -12,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 )
@@ -40,8 +40,12 @@ type TLSNamer interface {
 }
 
 const (
-	_AuthMessageSize            = 8 + ed25519.SignatureSize
-	_MaxBodySize                = 4 << 10
+	_ListenPath                 = "/listen"
+	_AddressLen                 = 43 // base64url(SHA-256(public key)), no padding
+	_AuthTimestampSize          = 8
+	_AuthMessageSize            = mldsa.MLDSA87PublicKeySize + mldsa.MLDSA87SignatureSize + _AuthTimestampSize
+	_AuthWindowSecs             = 30
+	_MaxBodySize                = 32 << 10
 	_InvalidCharacters          = "\n\r"
 	_SSEPrefixLen               = 6
 	_SSESuffixLen               = 2
@@ -51,7 +55,7 @@ const (
 
 var (
 	connectInternalRelaySet = []string{"1"}
-	sseAuthDomain           = []byte("connect.sse.v1\x00")
+	sseAuthOptions          = &mldsa.Options{Context: "connect.sse.v2"}
 	ssePrefix               = []byte("data: ")
 	sseSuffix               = []byte("\n\n")
 	sseKeepalive            = []byte(": ka\n\n")
@@ -64,9 +68,9 @@ var (
 		"X-Accel-Buffering: no\r\n" +
 		"\r\n")
 
-	errInvalidPubKey               = errors.New("invalid public key")
-	errInvalidEncoding             = errors.New("invalid encoding")
-	errInvalidSignatureLength      = errors.New("invalid signature length")
+	errInvalidAddress              = errors.New("invalid address")
+	errInvalidAuthLength           = errors.New("invalid auth length")
+	errInvalidPublicKey            = errors.New("invalid public key")
 	errTimestampOutsideWindow      = errors.New("timestamp outside window")
 	errSignatureVerificationFailed = errors.New("signature verification failed")
 )
@@ -81,14 +85,12 @@ type holderCacheEntry struct {
 }
 
 type server struct {
-	hub            *hub
-	gossip         *gossip // nil in single-node mode
-	pp             PeerProvider
-	proxyClient    *http.Client
-	holderCache    sync.Map // map[string]*holderCacheEntry, ingress-local, populated from directory proxy-throughs
-	framePool      sync.Pool
-	authDecodePool sync.Pool
-	authMsgPool    sync.Pool
+	hub         *hub
+	gossip      *gossip // nil in single-node mode
+	pp          PeerProvider
+	proxyClient *http.Client
+	holderCache sync.Map // map[string]*holderCacheEntry, ingress-local, populated from directory proxy-throughs
+	framePool   sync.Pool
 }
 
 // Servers holds the public-facing and internal gossip HTTP servers.
@@ -169,27 +171,17 @@ func newServer(ctx context.Context, pp PeerProvider) *server {
 				return &b
 			},
 		},
-		authDecodePool: sync.Pool{
-			New: func() any { b := make([]byte, _AuthMessageSize); return &b },
-		},
-		authMsgPool: sync.Pool{
-			New: func() any {
-				b := make([]byte, len(sseAuthDomain)+8)
-				copy(b, sseAuthDomain)
-				return &b
-			},
-		},
 	}
 }
 
 // ServeHTTP routes:
 //
-//	GET  /{pubkey}  — open SSE stream (client proves ownership)
-//	POST /{pubkey}  — deliver payload; proxy to peer on local miss
+//	POST /listen     — open SSE stream (client proves ownership of its address)
+//	POST /{address}  — deliver payload; proxy to peer on local miss
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	if r.Method == http.MethodOptions {
-		h.Set("Access-Control-Allow-Methods", "GET, POST")
+		h.Set("Access-Control-Allow-Methods", "POST")
 		h.Set("Access-Control-Allow-Headers", "Content-Type")
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -199,90 +191,73 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.pp != nil {
 		h.Set("Connect-Node", s.pp.Self())
 	}
-	pubKey := strings.Trim(r.URL.Path, "/")
-	if len(pubKey) != 43 {
-		http.Error(w, errInvalidPubKey.Error(), http.StatusBadRequest)
+	if r.Method != http.MethodPost {
+		http.NotFound(w, r)
 		return
 	}
-
-	switch r.Method {
-	case http.MethodGet:
-		s.listenForMessages(w, r, pubKey)
-	case http.MethodPost:
-		s.postMessage(w, r, pubKey)
-	default:
-		http.NotFound(w, r)
+	// Relay paths are checked first, by length alone, so the hot path does no
+	// string comparison.
+	path := r.URL.Path
+	if len(path) == _AddressLen+1 && path[0] == '/' {
+		s.postMessage(w, r, path[1:])
+		return
 	}
+	if path == _ListenPath {
+		s.listenForMessages(w, r)
+		return
+	}
+	http.Error(w, errInvalidAddress.Error(), http.StatusBadRequest)
 }
 
-// decodePubKey parses a base64url (no-padding) encoded ed25519 public key.
-func decodePubKey(s string) (ed25519.PublicKey, error) {
-	b, err := base64.RawURLEncoding.DecodeString(s)
-	if err != nil {
-		return nil, fmt.Errorf("base64 decode: %w", err)
-	}
-	if len(b) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("expected %d bytes, got %d", ed25519.PublicKeySize, len(b))
-	}
-	return ed25519.PublicKey(b), nil
+// addressOf returns the address of an encoded public key.
+func addressOf(publicKey []byte) string {
+	sum := sha256.Sum256(publicKey)
+	return base64.RawURLEncoding.EncodeToString(sum[:])
 }
 
-// verifyAuth checks that the request carries a valid ed25519 signature from pubkey.
+// verifyAuth checks a listen request body and returns the address it proves
+// ownership of. The body is
 //
-// rawSig is the raw base64url bytes of (sig || ts) where ts is an 8-byte
-// big-endian uint64 unix timestamp. The signature covers sseAuthDomain || ts.
-// Timestamp must be within ±60s of server time (lenient window for the decode
-// path; the ±2s enforcement is documented in CLAUDE.md for the strict window).
-func (s *server) verifyAuth(rawSig []byte, pubkey ed25519.PublicKey) error {
-	rawp := s.authDecodePool.Get().(*[]byte)
-	n, err := base64.RawURLEncoding.Decode(*rawp, rawSig)
+//	public key ‖ signature ‖ ts
+//
+// where ts is an 8-byte big-endian unix timestamp within ±_AuthWindowSecs of
+// server time, and the signature covers ts.
+func verifyAuth(auth []byte) (string, error) {
+	if len(auth) != _AuthMessageSize {
+		return "", errInvalidAuthLength
+	}
+	keyBytes, rest := auth[:mldsa.MLDSA87PublicKeySize], auth[mldsa.MLDSA87PublicKeySize:]
+	sig, tsBytes := rest[:mldsa.MLDSA87SignatureSize], rest[mldsa.MLDSA87SignatureSize:]
+
+	delta := time.Now().Unix() - int64(binary.BigEndian.Uint64(tsBytes))
+	if delta < -_AuthWindowSecs || delta > _AuthWindowSecs {
+		return "", errTimestampOutsideWindow
+	}
+
+	key, err := mldsa.NewPublicKey(mldsa.MLDSA87(), keyBytes)
 	if err != nil {
-		s.authDecodePool.Put(rawp)
-		return errInvalidEncoding
+		return "", errInvalidPublicKey
 	}
-	if n != _AuthMessageSize {
-		s.authDecodePool.Put(rawp)
-		return errInvalidSignatureLength
+	if err := mldsa.Verify(key, tsBytes, sig, sseAuthOptions); err != nil {
+		return "", errSignatureVerificationFailed
 	}
-
-	sig := (*rawp)[:ed25519.SignatureSize]
-	tsBytes := (*rawp)[ed25519.SignatureSize:n]
-	ts := int64(binary.BigEndian.Uint64(tsBytes))
-
-	delta := time.Now().Unix() - ts
-	if delta < -60 || delta > 2 {
-		s.authDecodePool.Put(rawp)
-		return errTimestampOutsideWindow
-	}
-
-	msgp := s.authMsgPool.Get().(*[]byte)
-	copy((*msgp)[len(sseAuthDomain):], tsBytes)
-	ok := ed25519.Verify(pubkey, *msgp, sig)
-	s.authMsgPool.Put(msgp)
-	s.authDecodePool.Put(rawp)
-
-	if !ok {
-		return errSignatureVerificationFailed
-	}
-	return nil
+	return addressOf(keyBytes), nil
 }
 
 // listenForMessages hijacks the connection after auth, writes the SSE response
 // headers, registers with the hub, and returns — freeing the handler goroutine.
-func (s *server) listenForMessages(w http.ResponseWriter, r *http.Request, pubkeyStr string) {
-	pubkey, err := decodePubKey(pubkeyStr)
+func (s *server) listenForMessages(w http.ResponseWriter, r *http.Request) {
+	// The body must be read to EOF before the connection is hijacked. The extra
+	// byte lets an exact-length body reach EOF and an oversized one be rejected.
+	auth := make([]byte, _AuthMessageSize+1)
+	n, err := io.ReadFull(r.Body, auth)
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		http.Error(w, "read error", http.StatusBadRequest)
+		return
+	}
+
+	address, err := verifyAuth(auth[:n])
 	if err != nil {
-		http.Error(w, "invalid public key", http.StatusBadRequest)
-		return
-	}
-
-	sigStr := r.URL.Query().Get("sig")
-	if sigStr == "" {
-		http.Error(w, "missing signature", http.StatusUnauthorized)
-		return
-	}
-
-	if err := s.verifyAuth([]byte(sigStr), pubkey); err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
@@ -308,18 +283,18 @@ func (s *server) listenForMessages(w http.ResponseWriter, r *http.Request, pubke
 
 	token := ""
 	if s.gossip != nil {
-		token = s.gossip.tokenFor(pubkeyStr)
+		token = s.gossip.tokenFor(address)
 	}
 	if _, err := nc.Write([]byte("data: " + token + "\n\n")); err != nil {
 		nc.Close()
 		return
 	}
 
-	fmt.Printf("Listening for %s with token %s from %s: %v\n", pubkeyStr, token, r.RemoteAddr, r.Header)
+	fmt.Printf("Listening for %s with token %s from %s: %v\n", address, token, r.RemoteAddr, r.Header)
 
-	s.hub.register(pubkeyStr, nc)
+	s.hub.register(address, nc)
 	if s.gossip != nil {
-		go s.gossip.registerInDirectory(pubkeyStr)
+		go s.gossip.registerInDirectory(address)
 	}
 }
 
@@ -350,7 +325,9 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request, targetStr s
 	framep := s.framePool.Get().(*[]byte)
 	defer s.framePool.Put(framep)
 
-	body := (*framep)[_SSEPrefixLen : _SSEPrefixLen+_MaxBodySize]
+	// One byte past the limit, so an oversized body is rejected, not truncated.
+	// The space reserved for sseSuffix always has room for it.
+	body := (*framep)[_SSEPrefixLen : _SSEPrefixLen+_MaxBodySize+1]
 	n, err := io.ReadFull(r.Body, body)
 	if err == io.EOF {
 		http.Error(w, "empty body", http.StatusBadRequest)
@@ -361,8 +338,13 @@ func (s *server) postMessage(w http.ResponseWriter, r *http.Request, targetStr s
 		return
 	}
 
+	if n > _MaxBodySize {
+		http.Error(w, "body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
 	if bytes.ContainsAny(body[:n], _InvalidCharacters) {
-		http.Error(w, "body must not contain newlines; send base64-encoded data", http.StatusBadRequest)
+		http.Error(w, "body must not contain newlines", http.StatusBadRequest)
 		return
 	}
 

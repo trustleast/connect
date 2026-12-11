@@ -4,11 +4,11 @@
 //
 // Usage:
 //
-//   # Listen mode — print pubkey and wait:
+//   # Listen mode — print address and wait:
 //   node browser-ping.mjs <serverURL>
 //
-//   # Dial mode — ping the remote pubkey and exit on pong:
-//   node browser-ping.mjs <serverURL> <remotePubkey>
+//   # Dial mode — ping the remote address and exit on pong:
+//   node browser-ping.mjs <serverURL> <remoteAddress>
 
 import http from "node:http";
 import { readFile } from "node:fs/promises";
@@ -17,10 +17,10 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const [serverUrl, remotePubkey] = process.argv.slice(2);
+const [serverUrl, remoteAddress] = process.argv.slice(2);
 
 if (!serverUrl) {
-  console.error("usage: browser-ping.mjs serverURL [remote-pubkey]");
+  console.error("usage: browser-ping.mjs serverURL [remote-address]");
   process.exit(1);
 }
 
@@ -40,7 +40,7 @@ const server = http.createServer(async (req, res) => {
     if (report.status === "ok") done.resolve();
     if (report.status === "fail") done.reject(new Error(report.message || "ping failed"));
     if (report.status === "listening") {
-      // In listen mode, print the pubkey and keep the server running.
+      // In listen mode, print the address and keep the server running.
       console.log(report.message);
     }
     return;
@@ -69,15 +69,15 @@ server.listen(0, "127.0.0.1", async () => {
     `${base}/?server=${encodeURIComponent(serverUrl)}` +
     `&report=${encodeURIComponent(`${base}/report`)}` +
     `&client=${encodeURIComponent("/dist/index.js")}`;
-  if (remotePubkey) {
-    pageURL += `&remote=${encodeURIComponent(remotePubkey)}`;
+  if (remoteAddress) {
+    pageURL += `&remote=${encodeURIComponent(remoteAddress)}`;
   }
 
   log(`opening ${pageURL}`);
   openBrowser(pageURL);
 });
 
-if (remotePubkey) {
+if (remoteAddress) {
   try {
     await done.promise;
     server.close();

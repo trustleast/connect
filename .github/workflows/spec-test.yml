@@ -2,7 +2,9 @@ name: Spec Test
 
 # Runs the latest released spec-tester against each client library, through a
 # signaling server built from this PR. The released tester is the reference
-# implementation of the protocol as it last shipped.
+# implementation of the protocol as it last shipped. A PR that changes VERSION
+# starts a new protocol line that the released tester cannot speak, so the tester
+# is built from the PR instead.
 
 on:
   pull_request:
@@ -34,17 +36,23 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.25"
+          go-version: "1.27"
           cache-dependency-path: |
             goclient/go.sum
             signaling/go.sum
             signaling/cmd/server/go.sum
 
-      - name: Download latest spec-tester
+      - name: Get spec-tester
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           mkdir -p bin
+          git fetch --depth=1 origin "$BASE_REF"
+          if ! git diff --quiet FETCH_HEAD -- VERSION; then
+            go build -o bin/spec-tester ./goclient/cmd/spec-tester
+            exit 0
+          fi
           gh release download --pattern "spec-tester-linux-amd64" --output bin/spec-tester
           chmod +x bin/spec-tester
 

@@ -1,27 +1,40 @@
-// Domain separation tags for each signing context.
-// Prevents cross-context signature confusion when the same key is used across
-// multiple message types. Must match across all client implementations.
-const DOMAIN_SSE    = "connect.sse.v1\x00";
-const DOMAIN_OFFER  = "connect.offer.v1\x00";
-const DOMAIN_ANSWER = "connect.answer.v1\x00";
-const DOMAIN_ICE    = "connect.ice.v1\x00";
+// ML-DSA context strings, one per signing use. They prevent a signature made
+// for one purpose from being accepted for another. Must match across all
+// client implementations.
+const CONTEXT_SSE = "connect.sse.v2";
+const MESSAGE_CONTEXTS: Record<string, string> = {
+  offer: "connect.offer.v2",
+  answer: "connect.answer.v2",
+  candidate: "connect.ice.v2",
+};
+
+const ALGORITHM = "ML-DSA-87";
 
 const enc = new TextEncoder();
 
-// Concatenates any mix of Uint8Array and strings (UTF-8 encoded) into one buffer.
-function concat(...parts: (Uint8Array | string)[]): Uint8Array<ArrayBuffer> {
-  const arrays = parts.map((p) => (typeof p === "string" ? enc.encode(p) : p));
-  const total = arrays.reduce((n, a) => n + a.length, 0);
-  const out = new Uint8Array(new ArrayBuffer(total));
-  let offset = 0;
-  for (const a of arrays) {
-    out.set(a, offset);
-    offset += a.length;
-  }
-  return out;
-}
+/**
+ * The signed part of a relayed message. Every field is covered by the
+ * signature, and receivers ignore fields and types they do not know.
+ */
+export type WireMessage = {
+  type: string; // "offer" | "answer" | "candidate"
+  from: string; // sender address
+  to: string; // recipient address
+  challenge: string; // base64url(random[32]), set by dialer, echoed in all replies
+  data: unknown; // SDP string, or an array of RTCIceCandidateInit
+  ts?: number; // unix seconds; offers and answers only
+  key?: string; // base64url sender public key; offers and answers only
+  offerHash?: string; // base64url(SHA-256(offer JSON)); answers only
+  token?: string; // sender's node routing token; offers only
+};
 
-/** URL-safe base64 without padding. Use this for public keys in API surfaces and URL paths. */
+/**
+ * A parsed but not yet verified message. `body` holds the JSON exactly as
+ * received, because that is what the signature covers.
+ */
+export type ReceivedMessage = { msg: WireMessage; body: string; sig: string };
+
+/** URL-safe base64 without padding. */
 export function base64UrlEncode(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes))
     .replace(/\+/g, "-")
@@ -31,57 +44,143 @@ export function base64UrlEncode(bytes: Uint8Array): string {
 
 export function base64UrlDecode(str: string): Uint8Array<ArrayBuffer> {
   const std = str.replace(/-/g, "+").replace(/_/g, "/");
-  const rem = std.length % 4;
-  const padded = rem ? std + "=".repeat(4 - rem) : std;
-  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+  return Uint8Array.from(atob(std), (c) => c.charCodeAt(0));
 }
 
+/** base64url(SHA-256(data)). The hash of a public key is its owner's address. */
+export async function hash(data: Uint8Array<ArrayBuffer> | string): Promise<string> {
+  const bytes = typeof data === "string" ? enc.encode(data) : data;
+  return base64UrlEncode(
+    new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+  );
+}
 
-/** Signed payload for SSE subscription auth: domain || tsBytes */
-export function ssePayload(tsBytes: Uint8Array): Uint8Array<ArrayBuffer> {
-  return concat(DOMAIN_SSE, tsBytes);
+// TypeScript's DOM types do not include ML-DSA or the "raw-public" key format.
+
+export async function generateKeyPair(): Promise<CryptoKeyPair> {
+  return (await crypto.subtle.generateKey(ALGORITHM, false, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+}
+
+export async function exportPublicKey(
+  key: CryptoKey,
+): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(
+    await crypto.subtle.exportKey("raw-public" as "raw", key),
+  );
+}
+
+function importPublicKey(bytes: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw-public" as "raw", bytes, ALGORITHM, true, [
+    "verify",
+  ]);
+}
+
+function params(context: string): Algorithm {
+  return { name: ALGORITHM, context: enc.encode(context) } as Algorithm;
+}
+
+async function sign(
+  key: CryptoKey,
+  context: string,
+  data: Uint8Array<ArrayBuffer>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  return new Uint8Array(await crypto.subtle.sign(params(context), key, data));
 }
 
 /**
- * Signed payload for offer messages:
- *   "connect.offer.v1\0" || challenge[32] || ts[8] || answererPubkey[32] || offerSdp
- *
- * Binds the offer to a specific session (challenge), a freshness window (ts),
- * and the intended recipient (answererPubkey).
+ * Signs msg and returns its wire form, base64url(signature) "." JSON, along
+ * with the signed JSON. JSON.stringify emits no raw newlines, so the result is
+ * safe to frame as SSE.
  */
-export function offerPayload(
-  challenge: Uint8Array,
-  ts: Uint8Array,
-  answererPubkey: Uint8Array,
-  offerSdp: string,
-): Uint8Array<ArrayBuffer> {
-  return concat(DOMAIN_OFFER, challenge, ts, answererPubkey, offerSdp);
+export async function seal(
+  key: CryptoKey,
+  msg: WireMessage,
+): Promise<{ wire: string; body: string }> {
+  const body = JSON.stringify(msg);
+  const sig = await sign(key, MESSAGE_CONTEXTS[msg.type], enc.encode(body));
+  return { wire: `${base64UrlEncode(sig)}.${body}`, body };
+}
+
+/** Decodes a wire message without verifying it. Returns null if malformed. */
+export function parse(wire: string): ReceivedMessage | null {
+  const dot = wire.indexOf(".");
+  if (dot < 0) return null;
+  const body = wire.slice(dot + 1);
+  try {
+    const msg = JSON.parse(body);
+    if (
+      typeof msg?.type === "string" &&
+      typeof msg.from === "string" &&
+      typeof msg.to === "string" &&
+      typeof msg.challenge === "string"
+    ) {
+      return { msg, body, sig: wire.slice(0, dot) };
+    }
+  } catch {
+    // Not JSON.
+  }
+  return null;
+}
+
+/** Checks a message's signature. Never throws. */
+export async function verify(
+  key: CryptoKey,
+  { msg, body, sig }: ReceivedMessage,
+): Promise<boolean> {
+  try {
+    return await crypto.subtle.verify(
+      params(MESSAGE_CONTEXTS[msg.type]),
+      key,
+      base64UrlDecode(sig),
+      enc.encode(body),
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
- * Signed payload for answer messages:
- *   "connect.answer.v1\0" || challenge[32] || ts[8] || offerSdp || "\x00" || answerSdp
- *
- * Binds the answer to the session challenge, a freshness window (ts), and
- * the full offer SDP (which contains the dialer's DTLS fingerprint). The NUL
- * separator keeps concatenation unambiguous across two variable-length strings.
+ * Verifies an offer or answer, which carry the sender's public key: the key must
+ * hash to the sender's address and the signature must be valid. Returns the key
+ * for use in the rest of the session, or null on any failure.
  */
-export function answerPayload(
-  challenge: Uint8Array,
-  ts: Uint8Array,
-  offerSdp: string,
-  answerSdp: string,
-): Uint8Array<ArrayBuffer> {
-  return concat(DOMAIN_ANSWER, challenge, ts, offerSdp, "\x00", answerSdp);
+export async function verifyWithKey(
+  received: ReceivedMessage,
+): Promise<CryptoKey | null> {
+  const { msg } = received;
+  try {
+    if (typeof msg.key !== "string") return null;
+    const bytes = base64UrlDecode(msg.key);
+    if ((await hash(bytes)) !== msg.from) return null;
+    const key = await importPublicKey(bytes);
+    return (await verify(key, received)) ? key : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
- * Signed payload for ICE candidate messages:
- *   "connect.ice.v1\0" || challenge[32] || candidateJson
+ * Body that authenticates an SSE subscription:
+ *   public key ‖ signature(ts) ‖ ts
  */
-export function icePayload(
-  challenge: Uint8Array,
-  candidateJson: string,
-): Uint8Array<ArrayBuffer> {
-  return concat(DOMAIN_ICE, challenge, candidateJson);
+export async function listenAuth(
+  keyPair: CryptoKeyPair,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const ts = new Uint8Array(8);
+  new DataView(ts.buffer).setBigUint64(0, BigInt(Math.floor(Date.now() / 1000)));
+  const sig = await sign(keyPair.privateKey, CONTEXT_SSE, ts);
+  return concat(await exportPublicKey(keyPair.publicKey), sig, ts);
+}
+
+function concat(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
 }

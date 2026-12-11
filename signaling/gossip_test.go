@@ -2,8 +2,7 @@ package connect
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
+	"crypto/mldsa"
 	"testing"
 	"time"
 
@@ -46,28 +45,34 @@ func (g *gossip) injectPeer(pubkey string, proxyURL string) {
 // client connected — the filter contains a different key, not the one being
 // looked up. This exercises the missingMatchURL fallback in findPeer.
 func (g *gossip) injectStaleFilter(proxyURL string) {
-	_, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		panic("injectStaleFilter: " + err.Error())
-	}
-	f, err := xorfilter.NewBinaryFuse[uint8]([]uint64{pubkeyToUint64(pubKeyStr(priv))})
+	f, err := xorfilter.NewBinaryFuse[uint8]([]uint64{pubkeyToUint64("some-other-address")})
 	if err != nil {
 		panic("injectStaleFilter: " + err.Error())
 	}
 	g.peers.Store(proxyURL, &peerSnapshot{ts: time.Now(), filter: f})
 }
 
-// pubKeyStr encodes an ed25519 private key's public part as base64url.
-func pubKeyStr(priv ed25519.PrivateKey) string {
-	return base64.RawURLEncoding.EncodeToString(priv.Public().(ed25519.PublicKey))
+// newTestKey generates an identity key.
+func newTestKey(tb testing.TB) *mldsa.PrivateKey {
+	tb.Helper()
+	priv, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return priv
+}
+
+// keyAddress returns the address of a private key.
+func keyAddress(priv *mldsa.PrivateKey) string {
+	return addressOf(priv.PublicKey().Bytes())
 }
 
 // TestXorFilter verifies that BinaryFuse[uint8] contains keys after construction
-// and that pubkeyToUint64 is deterministic over base64url strings.
+// and that pubkeyToUint64 is deterministic over addresses.
 func TestXorFilter(t *testing.T) {
-	_, priv1, _ := ed25519.GenerateKey(nil)
-	_, priv2, _ := ed25519.GenerateKey(nil)
-	s1, s2 := pubKeyStr(priv1), pubKeyStr(priv2)
+	priv1 := newTestKey(t)
+	priv2 := newTestKey(t)
+	s1, s2 := keyAddress(priv1), keyAddress(priv2)
 	k1, k2 := pubkeyToUint64(s1), pubkeyToUint64(s2)
 
 	f, err := xorfilter.NewBinaryFuse[uint8]([]uint64{k1, k2})
@@ -89,9 +94,8 @@ func TestXorFilter(t *testing.T) {
 func TestGossipFindPeer(t *testing.T) {
 	g := newTestGossip()
 
-	_, priv, err := ed25519.GenerateKey(nil)
-	assertEqual(t, err, nil)
-	pub := pubKeyStr(priv)
+	priv := newTestKey(t)
+	pub := keyAddress(priv)
 
 	_, ok := g.findPeer(pub, "")
 	assertEqual(t, ok, false)
@@ -105,8 +109,8 @@ func TestGossipFindPeer(t *testing.T) {
 // TestNodeToken_deterministic verifies that nodeToken returns the same value for
 // identical inputs.
 func TestNodeToken_deterministic(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
-	pub := pubKeyStr(priv)
+	priv := newTestKey(t)
+	pub := keyAddress(priv)
 	tok1 := nodeToken(pub, "http://node1:8080")
 	tok2 := nodeToken(pub, "http://node1:8080")
 	assertEqual(t, tok1, tok2)
@@ -114,11 +118,11 @@ func TestNodeToken_deterministic(t *testing.T) {
 
 // TestNodeToken_differentPubkey verifies that different pubkeys produce different tokens.
 func TestNodeToken_differentPubkey(t *testing.T) {
-	_, priv1, _ := ed25519.GenerateKey(nil)
-	_, priv2, _ := ed25519.GenerateKey(nil)
+	priv1 := newTestKey(t)
+	priv2 := newTestKey(t)
 	proxyURL := "http://node1:8080"
-	tok1 := nodeToken(pubKeyStr(priv1), proxyURL)
-	tok2 := nodeToken(pubKeyStr(priv2), proxyURL)
+	tok1 := nodeToken(keyAddress(priv1), proxyURL)
+	tok2 := nodeToken(keyAddress(priv2), proxyURL)
 	if tok1 == tok2 {
 		t.Fatal("different pubkeys should produce different tokens")
 	}
@@ -127,8 +131,8 @@ func TestNodeToken_differentPubkey(t *testing.T) {
 // TestNodeToken_differentNode verifies that the same pubkey on different nodes
 // produces different tokens.
 func TestNodeToken_differentNode(t *testing.T) {
-	_, priv, _ := ed25519.GenerateKey(nil)
-	pub := pubKeyStr(priv)
+	priv := newTestKey(t)
+	pub := keyAddress(priv)
 	tok1 := nodeToken(pub, "http://node1:8080")
 	tok2 := nodeToken(pub, "http://node2:8080")
 	if tok1 == tok2 {
@@ -140,8 +144,8 @@ func TestNodeToken_differentNode(t *testing.T) {
 // a key, the peer whose token matches wins over the most-recent-timestamp heuristic.
 func TestFindPeer_tokenTiebreaker(t *testing.T) {
 	g := newTestGossip()
-	_, priv, _ := ed25519.GenerateKey(nil)
-	pub := pubKeyStr(priv)
+	priv := newTestKey(t)
+	pub := keyAddress(priv)
 
 	// Both peers share the same filter to simulate a false positive on peer2.
 	f, err := xorfilter.NewBinaryFuse[uint8]([]uint64{pubkeyToUint64(pub)})
@@ -170,8 +174,8 @@ func TestFindPeer_tokenTiebreaker(t *testing.T) {
 // This covers the window between a client connecting and the next gossip broadcast.
 func TestFindPeer_tokenMissingMatchFallback(t *testing.T) {
 	g := newTestGossip()
-	_, priv, _ := ed25519.GenerateKey(nil)
-	pub := pubKeyStr(priv)
+	priv := newTestKey(t)
+	pub := keyAddress(priv)
 
 	// Inject a stale filter — built before the client connected, so it contains
 	// some other key but not pub.

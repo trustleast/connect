@@ -7,10 +7,10 @@ import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const [serverUrl, targetPubkey] = process.argv.slice(2);
+const [serverUrl, targetAddress] = process.argv.slice(2);
 
-if (!serverUrl || !targetPubkey) {
-  console.error("usage: browser-spec-candidate.mjs serverURL remote-pubkey");
+if (!serverUrl || !targetAddress) {
+  console.error("usage: browser-spec-candidate.mjs serverURL remote-address");
   process.exit(1);
 }
 
@@ -51,7 +51,7 @@ server.listen(0, "127.0.0.1", async () => {
   const base = `http://127.0.0.1:${address.port}`;
   const pageURL =
     `${base}/?server=${encodeURIComponent(serverUrl)}` +
-    `&target=${encodeURIComponent(targetPubkey)}` +
+    `&target=${encodeURIComponent(targetAddress)}` +
     `&report=${encodeURIComponent(`${base}/report`)}` +
     `&client=${encodeURIComponent("/dist/index.js")}`;
 

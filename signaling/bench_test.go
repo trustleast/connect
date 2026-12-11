@@ -3,13 +3,13 @@ package connect
 import (
 	"bufio"
 	"bytes"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,29 +17,21 @@ import (
 
 var testSDP = []byte(base64.StdEncoding.EncodeToString([]byte("v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:test\r\na=ice-pwd:testpassword\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\n")))
 
-func connectSSE(tb testing.TB, serverURL string, priv ed25519.PrivateKey) *http.Response {
+// listenAuth builds a listen request body: public key ‖ signature ‖ ts.
+func listenAuth(tb testing.TB, priv *mldsa.PrivateKey, at time.Time) []byte {
 	tb.Helper()
-
-	pubRaw := priv.Public()
-	pub, ok := pubRaw.(ed25519.PublicKey)
-	if !ok {
-		tb.Fatalf("invalid public key type: %T", pubRaw)
-	}
-
-	pubStr := base64.RawURLEncoding.EncodeToString(pub)
-
-	tsBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(tsBytes, uint64(time.Now().Unix()))
-	sig := ed25519.Sign(priv, append([]byte(sseAuthDomain), tsBytes...))
-	combined := append(sig, tsBytes...)
-
-	sigParam := url.QueryEscape(base64.RawURLEncoding.EncodeToString(combined))
-	req, err := http.NewRequest(http.MethodGet, serverURL+"/"+pubStr+"?sig="+sigParam, nil)
+	ts := binary.BigEndian.AppendUint64(nil, uint64(at.Unix()))
+	sig, err := priv.Sign(nil, ts, sseAuthOptions)
 	if err != nil {
 		tb.Fatal(err)
 	}
+	return slices.Concat(priv.PublicKey().Bytes(), sig, ts)
+}
 
-	resp, err := http.DefaultClient.Do(req)
+func connectSSE(tb testing.TB, serverURL string, priv *mldsa.PrivateKey) *http.Response {
+	tb.Helper()
+
+	resp, err := http.Post(serverURL+_ListenPath, "", bytes.NewReader(listenAuth(tb, priv, time.Now())))
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -61,8 +53,8 @@ func BenchmarkSSERoundtrip(b *testing.B) {
 	srv := httptest.NewServer(newServer(b.Context(), nil))
 	defer srv.Close()
 
-	receiverPub, receiverPriv, _ := ed25519.GenerateKey(nil)
-	receiverStr := base64.RawURLEncoding.EncodeToString(receiverPub)
+	receiverPriv := newTestKey(b)
+	receiverStr := keyAddress(receiverPriv)
 
 	sse := connectSSE(b, srv.URL, receiverPriv)
 	defer sse.Body.Close()
@@ -81,6 +73,8 @@ func BenchmarkSSERoundtrip(b *testing.B) {
 			b.Errorf("SSE read error: %v", err)
 		}
 	}()
+
+	<-delivered // node routing token
 
 	expected := string(testSDP)
 
@@ -104,7 +98,7 @@ func BenchmarkSSERoundtrip(b *testing.B) {
 // BenchmarkSSEConnect measures the cost of opening a single SSE connection:
 // auth verification, hijack, sseResponse write, and hub registration.
 //
-// Keypairs are pre-generated to exclude ed25519.GenerateKey from the measured
+// Keypairs are pre-generated to exclude key generation from the measured
 // path. A pool of 256 pubkeys is reused in rotation — each new connection
 // evicts its predecessor, keeping the hub size bounded at 256 entries.
 func BenchmarkSSEConnect(b *testing.B) {
@@ -112,13 +106,9 @@ func BenchmarkSSEConnect(b *testing.B) {
 	defer srv.Close()
 
 	const poolSize = 256
-	type kp struct {
-		pub  ed25519.PublicKey
-		priv ed25519.PrivateKey
-	}
-	pool := make([]kp, poolSize)
+	pool := make([]*mldsa.PrivateKey, poolSize)
 	for i := range pool {
-		pool[i].pub, pool[i].priv, _ = ed25519.GenerateKey(nil)
+		pool[i] = newTestKey(b)
 	}
 
 	var open [poolSize]*http.Response
@@ -127,8 +117,7 @@ func BenchmarkSSEConnect(b *testing.B) {
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		k := pool[i%poolSize]
-		resp := connectSSE(b, srv.URL, k.priv)
+		resp := connectSSE(b, srv.URL, pool[i%poolSize])
 		if old := open[i%poolSize]; old != nil {
 			old.Body.Close()
 		}
@@ -149,18 +138,21 @@ These are theoretical things we can't avoid paying on every request.
 BenchmarkHTTPRoundtrip is the net/http floor — the minimum overhead a request can ever cost.
 */
 
-// BenchmarkED25519 measures a single ed25519 Sign + Verify pair — the minimum
-// crypto cost paid on every POST (sender signs, server verifies).
-func BenchmarkED25519(b *testing.B) {
-	pub, priv, _ := ed25519.GenerateKey(nil)
-	msg := []byte("ts\nPOST\n/path\nbody")
+// BenchmarkMLDSA measures a single ML-DSA-87 Sign + Verify pair — the minimum
+// crypto cost of opening an SSE stream (client signs, server verifies).
+func BenchmarkMLDSA(b *testing.B) {
+	priv := newTestKey(b)
+	pub := priv.PublicKey()
+	msg := []byte("ts-hostname")
 
 	b.ReportAllocs()
 	b.ResetTimer()
 
 	for i := 0; i < b.N; i++ {
-		sig := ed25519.Sign(priv, msg)
-		ed25519.Verify(pub, msg, sig)
+		sig, _ := priv.Sign(nil, msg, sseAuthOptions)
+		if err := mldsa.Verify(pub, msg, sig, sseAuthOptions); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

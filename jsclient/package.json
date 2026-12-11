@@ -1,7 +1,7 @@
 {
   "name": "@trustleast/connect",
   "version": "0.2.0",
-  "description": "Ed25519-authenticated WebRTC connect client",
+  "description": "Post-quantum authenticated WebRTC connect client",
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
