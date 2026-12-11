@@ -7,7 +7,7 @@ sequenceDiagram
     note over D,A: each client has an ML-DSA-87 keypair<br/>address = base64url( SHA-256(public key) )
 
     %% ── SSE subscription ──────────────────────────────────────────────
-    D->>S: POST /listen<br/>body: public_key ‖ sign(ts[8] ‖ server hostname) ‖ ts[8]
+    D->>S: POST /listen<br/>body: public_key ‖ sign(ts[8]) ‖ ts[8]
     S-->>D: 200 text/event-stream (open)
     S-->>D: data: dialer_token (node routing token)
 
@@ -81,7 +81,7 @@ Receivers ignore fields and `type` values they do not know. This leaves room for
 
 6. **Timestamp freshness** — offers and answers outside ±30s are rejected. Candidates carry no `ts`, because the challenge already ties them to one session.
 
-7. **SSE subscription auth** — the signature covers the server's hostname, so a malicious relay cannot replay a client's subscription to another relay and take over its stream. The server compares it with its own configured hostname, not the request's `Host` header. The timestamp window is ±30s.
+7. **SSE subscription auth** — the signature covers only the timestamp, which must be within ±30s. It proves the subscriber holds the key for its address, so no one else can squat on it. It does not name the server: a relay a client subscribes to can replay that subscription to another relay within the window and take over the client's stream there. The attacker then receives offers sent to that client (SDPs, including candidate IPs) and can evict the real listener, but cannot answer, because answers must be signed by the client's key. A client already trusts its relay with this metadata, so the added exposure only applies to clients that subscribe to more than one relay. Binding the server's hostname was rejected: it breaks when `/listen` is redirected to a node hostname, and a server-issued nonce would add a round trip and state.
 
 8. **Authorization callback** — `AcceptConnection(from)` runs after verification and before a PeerConnection exists. Returning false sends no response, so the dialer cannot learn whether the address is active.
 

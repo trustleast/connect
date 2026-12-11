@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -19,10 +18,10 @@ import (
 var testSDP = []byte(base64.StdEncoding.EncodeToString([]byte("v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:test\r\na=ice-pwd:testpassword\r\na=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\n")))
 
 // listenAuth builds a listen request body: public key ‖ signature ‖ ts.
-func listenAuth(tb testing.TB, priv *mldsa.PrivateKey, hostname string, at time.Time) []byte {
+func listenAuth(tb testing.TB, priv *mldsa.PrivateKey, at time.Time) []byte {
 	tb.Helper()
 	ts := binary.BigEndian.AppendUint64(nil, uint64(at.Unix()))
-	sig, err := priv.Sign(nil, append(bytes.Clone(ts), hostname...), sseAuthOptions)
+	sig, err := priv.Sign(nil, ts, sseAuthOptions)
 	if err != nil {
 		tb.Fatal(err)
 	}
@@ -32,11 +31,7 @@ func listenAuth(tb testing.TB, priv *mldsa.PrivateKey, hostname string, at time.
 func connectSSE(tb testing.TB, serverURL string, priv *mldsa.PrivateKey) *http.Response {
 	tb.Helper()
 
-	u, err := url.Parse(serverURL)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	resp, err := http.Post(serverURL+_ListenPath, "", bytes.NewReader(listenAuth(tb, priv, u.Hostname(), time.Now())))
+	resp, err := http.Post(serverURL+_ListenPath, "", bytes.NewReader(listenAuth(tb, priv, time.Now())))
 	if err != nil {
 		tb.Fatal(err)
 	}

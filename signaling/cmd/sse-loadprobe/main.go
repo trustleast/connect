@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"sort"
@@ -438,17 +437,13 @@ func openSSE(ctx context.Context, client *http.Client, targetURL string) (connHo
 	if err != nil {
 		return connHold{}, err
 	}
-	u, err := url.Parse(targetURL)
-	if err != nil {
-		return connHold{}, err
-	}
 	pub := priv.PublicKey().Bytes()
 	sum := sha256.Sum256(pub)
 	address := base64.RawURLEncoding.EncodeToString(sum[:])
 
-	// Listen auth: public key ‖ signature(ts ‖ hostname) ‖ ts.
+	// Listen auth: public key ‖ signature(ts) ‖ ts.
 	ts := binary.BigEndian.AppendUint64(nil, uint64(time.Now().Unix()))
-	sig, err := priv.Sign(nil, slices.Concat(ts, []byte(u.Hostname())), &mldsa.Options{Context: sseAuthContext})
+	sig, err := priv.Sign(nil, ts, &mldsa.Options{Context: sseAuthContext})
 	if err != nil {
 		return connHold{}, err
 	}

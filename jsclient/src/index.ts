@@ -56,8 +56,8 @@ export interface ConnectOptions {
    */
   acceptConnection?: (remoteAddress: string) => boolean | Promise<boolean>;
   /**
-   * Called when an incoming offer has been verified and accepted, after
-   * setRemoteDescription but before the answer is created. Wire ondatachannel
+   * Called when an incoming offer has been verified and accepted, before
+   * setRemoteDescription and before the answer is sent. Wire ondatachannel
    * and media track handlers here. The PC may still be closed by the library
    * if a subsequent ICE candidate fails auth.
    */
@@ -503,8 +503,9 @@ export class ConnectClient {
     this.requireDtls13(key, incoming);
 
     try {
-      await incoming.setRemoteDescription({ type: "offer", sdp: msg.data });
+      // Before setRemoteDescription, which fires the track events.
       this.options.onIncoming?.(incoming, msg.from);
+      await incoming.setRemoteDescription({ type: "offer", sdp: msg.data });
       const answer = await incoming.createAnswer();
       await incoming.setLocalDescription(answer);
       const { wire } = await this.seal(msg.from, msg.challenge, {
@@ -576,11 +577,6 @@ export class ConnectClient {
   }
 
   private async runSSE(): Promise<void> {
-    // URL.hostname keeps the brackets around IPv6 addresses; the server does not.
-    const hostname = new URL(
-      this.options.serverUrl,
-      globalThis.location?.href,
-    ).hostname.replace(/^\[|\]$/g, "");
     const dec = new TextDecoder();
     let backoff = RECONNECT_BASE_MS;
 
@@ -621,7 +617,7 @@ export class ConnectClient {
         // A binary body has no Content-Type, so browsers skip the CORS preflight.
         const resp = await fetch(`${this.options.serverUrl}/listen`, {
           method: "POST",
-          body: await listenAuth(this.keyPair, hostname),
+          body: await listenAuth(this.keyPair),
           signal: AbortSignal.any([this.abort.signal, sseAbort.signal]),
         });
 

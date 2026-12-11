@@ -711,11 +711,7 @@ func (c *Client) connectSSE(ctx context.Context) error {
 			c.sseGate.Lock()
 		}
 	}()
-	server, err := url.Parse(c.opts.ServerURL)
-	if err != nil {
-		return err
-	}
-	auth, err := listenAuth(c.opts.PrivateKey, strings.ToLower(server.Hostname()))
+	auth, err := listenAuth(c.opts.PrivateKey)
 	if err != nil {
 		return err
 	}

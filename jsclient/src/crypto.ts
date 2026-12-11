@@ -164,21 +164,14 @@ export async function verifyWithKey(
 
 /**
  * Body that authenticates an SSE subscription:
- *   public key ‖ signature(ts ‖ hostname) ‖ ts
- *
- * Naming the server stops it from replaying the signature to another one.
+ *   public key ‖ signature(ts) ‖ ts
  */
 export async function listenAuth(
   keyPair: CryptoKeyPair,
-  hostname: string,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const ts = new Uint8Array(8);
   new DataView(ts.buffer).setBigUint64(0, BigInt(Math.floor(Date.now() / 1000)));
-  const sig = await sign(
-    keyPair.privateKey,
-    CONTEXT_SSE,
-    concat(ts, enc.encode(hostname)),
-  );
+  const sig = await sign(keyPair.privateKey, CONTEXT_SSE, ts);
   return concat(await exportPublicKey(keyPair.publicKey), sig, ts);
 }
 

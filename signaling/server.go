@@ -13,8 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
-	"strings"
 	"sync"
 	"time"
 )
@@ -90,7 +88,6 @@ type server struct {
 	hub         *hub
 	gossip      *gossip // nil in single-node mode
 	pp          PeerProvider
-	hostname    string // public hostname clients sign into listen auth; empty accepts the request's Host
 	proxyClient *http.Client
 	holderCache sync.Map // map[string]*holderCacheEntry, ingress-local, populated from directory proxy-throughs
 	framePool   sync.Pool
@@ -107,14 +104,10 @@ type Servers struct {
 
 // NewServers constructs the public and gossip HTTP servers.
 // When pp is nil the server runs in single-node mode and Gossip is nil.
-// hostname is the public hostname clients connect to. Listen auth signed for any
-// other hostname is rejected, so another relay cannot replay it here. When empty,
-// the request's Host is trusted instead, which is only suitable for local use.
 // Serve Public on the public listener (optionally wrapped with TLS) and
 // Gossip on a separate internal-only listener bound to pp.GossipAddr().
-func NewServers(ctx context.Context, pp PeerProvider, hostname string) *Servers {
+func NewServers(ctx context.Context, pp PeerProvider) *Servers {
 	s := newServer(ctx, pp)
-	s.hostname = hostname
 	public := &http.Server{
 		Handler: s,
 		// Disable HTTP/2: ServeTLS enables it automatically via ALPN, but
@@ -202,16 +195,18 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if r.URL.Path == _ListenPath {
+	// Relay paths are checked first, by length alone, so the hot path does no
+	// string comparison.
+	path := r.URL.Path
+	if len(path) == _AddressLen+1 && path[0] == '/' {
+		s.postMessage(w, r, path[1:])
+		return
+	}
+	if path == _ListenPath {
 		s.listenForMessages(w, r)
 		return
 	}
-	address := strings.Trim(r.URL.Path, "/")
-	if len(address) != _AddressLen {
-		http.Error(w, errInvalidAddress.Error(), http.StatusBadRequest)
-		return
-	}
-	s.postMessage(w, r, address)
+	http.Error(w, errInvalidAddress.Error(), http.StatusBadRequest)
 }
 
 // addressOf returns the address of an encoded public key.
@@ -226,8 +221,8 @@ func addressOf(publicKey []byte) string {
 //	public key ‖ signature ‖ ts
 //
 // where ts is an 8-byte big-endian unix timestamp within ±_AuthWindowSecs of
-// server time, and the signature covers ts ‖ hostname.
-func verifyAuth(auth []byte, hostname string) (string, error) {
+// server time, and the signature covers ts.
+func verifyAuth(auth []byte) (string, error) {
 	if len(auth) != _AuthMessageSize {
 		return "", errInvalidAuthLength
 	}
@@ -243,19 +238,10 @@ func verifyAuth(auth []byte, hostname string) (string, error) {
 	if err != nil {
 		return "", errInvalidPublicKey
 	}
-	msg := append(tsBytes[:_AuthTimestampSize:_AuthTimestampSize], hostname...)
-	if err := mldsa.Verify(key, msg, sig, sseAuthOptions); err != nil {
+	if err := mldsa.Verify(key, tsBytes, sig, sseAuthOptions); err != nil {
 		return "", errSignatureVerificationFailed
 	}
 	return addressOf(keyBytes), nil
-}
-
-// authHostname returns the hostname that listen auth must be signed for.
-func (s *server) authHostname(r *http.Request) string {
-	if s.hostname != "" {
-		return s.hostname
-	}
-	return (&url.URL{Host: r.Host}).Hostname()
 }
 
 // listenForMessages hijacks the connection after auth, writes the SSE response
@@ -270,7 +256,7 @@ func (s *server) listenForMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	address, err := verifyAuth(auth[:n], s.authHostname(r))
+	address, err := verifyAuth(auth[:n])
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return

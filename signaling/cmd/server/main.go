@@ -227,15 +227,7 @@ func run(ctx context.Context) error {
 		ln = tls.NewListener(ln, tlsCfg)
 	}
 
-	// The certificate is issued for the exact public hostname.
-	hostname := ""
-	if cfg.Cert != "" {
-		hostname, err = certServerName(cfg.Cert)
-		if err != nil {
-			return fmt.Errorf("reading certificate hostname: %w", err)
-		}
-	}
-	srvs := connect.NewServers(ctx, pp, hostname)
+	srvs := connect.NewServers(ctx, pp)
 
 	if srvs.Gossip != nil {
 		gossipLn, err := lc.Listen(ctx, "tcp", cfg.GossipAddr)

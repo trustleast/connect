@@ -54,7 +54,7 @@ func run(ctx context.Context) error {
 	}
 
 	fmt.Println("Listening on:", *network, *addr)
-	srvs := connect.NewServers(ctx, pp, "")
+	srvs := connect.NewServers(ctx, pp)
 
 	if srvs.Gossip != nil {
 		gossipLn, err := lc.Listen(ctx, "tcp", *gossipAddr)

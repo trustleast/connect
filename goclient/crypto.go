@@ -112,11 +112,10 @@ func (m *receivedMessage) verifyWithKey() (*mldsa.PublicKey, error) {
 }
 
 // listenAuth returns the body that authenticates an SSE subscription:
-// public key ‖ signature(ts ‖ hostname) ‖ ts. Naming the server stops it from
-// replaying the signature to another one.
-func listenAuth(key *mldsa.PrivateKey, hostname string) ([]byte, error) {
+// public key ‖ signature(ts) ‖ ts.
+func listenAuth(key *mldsa.PrivateKey) ([]byte, error) {
 	ts := binary.BigEndian.AppendUint64(nil, uint64(time.Now().Unix()))
-	sig, err := key.Sign(nil, slices.Concat(ts, []byte(hostname)), &mldsa.Options{Context: contextSSE})
+	sig, err := key.Sign(nil, ts, &mldsa.Options{Context: contextSSE})
 	if err != nil {
 		return nil, err
 	}
